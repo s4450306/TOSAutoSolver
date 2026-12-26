@@ -146,6 +146,33 @@ class StartAndCount(unittest.TestCase):
             self.assertTrue({">=": total >= n, "==": total == n, "<=": total <= n}[op])
 
 
+class ElectricAndForbid(unittest.TestCase):
+    def test_electric_follows_rune(self):
+        cells = [Cell(**vars(c)) for c in RANDOM]
+        for i in (4, 17, 28):
+            cells[i].electric = True
+        sol = solver.solve(cells, solver.Goals(), beam_width=1500, max_steps=40, time_limit=20)
+        self.assertEqual(sol.status, [("電擊珠全消(3 顆)", True)])
+        final = solver.apply_path(cells, sol.path)
+        cleared = 0
+        for _, mask in groups(final):
+            cleared |= mask
+        marked = [i for i, c in enumerate(final) if c.electric]
+        self.assertEqual(len(marked), 3)
+        self.assertTrue(all(cleared >> i & 1 for i in marked))
+
+    def test_forbid(self):
+        goals = solver.Goals(forbid_elements={0, 1})
+        sol = solver.solve(RANDOM, goals, beam_width=1500, max_steps=40, time_limit=20)
+        self.assertTrue(all(ok for _, ok in sol.status), sol.status)
+        found = {e for e, _ in groups(solver.apply_path(RANDOM, sol.path))}
+        self.assertFalse(found & {0, 1})
+
+    def test_conflict_warning(self):
+        goals = solver.Goals(forbid_elements={0}, require_elements={0})
+        self.assertTrue(solver.Evaluator(RANDOM, goals).warnings())
+
+
 class Vision(unittest.TestCase):
     def synthetic(self):
         hues = [105, 3, 60, 25, 140, 165]
