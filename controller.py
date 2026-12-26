@@ -88,6 +88,7 @@ class SafeDragger:
             if wait(cfg["hold_before_ms"] / 1000):
                 return False
             deadline = time.perf_counter() + cfg["drag_time_limit_s"]
+            due = time.perf_counter()  # 依固定時刻表移動,避免誤差累積
             for (x0, y0), (x1, y1) in zip(points, points[1:]):
                 for i in range(1, substeps + 1):
                     if self.stop_event.is_set():
@@ -95,9 +96,11 @@ class SafeDragger:
                     if time.perf_counter() > deadline:
                         raise TimeoutError("超過拖曳時間上限,已放開滑鼠。請調快速度或減少步數。")
                     self.mouse.move(x0 + (x1 - x0) * i / substeps, y0 + (y1 - y0) * i / substeps)
-                    if wait(step_s):
+                    due += step_s
+                    if wait(max(0.0, due - time.perf_counter())):
                         return False
-                if wait(cfg["cell_pause_ms"] / 1000):
+                due += cfg["cell_pause_ms"] / 1000
+                if wait(max(0.0, due - time.perf_counter())):
                     return False
             return not wait(cfg["hold_after_ms"] / 1000)
         finally:
@@ -126,15 +129,22 @@ class HotkeyWatcher(threading.Thread):
             time.sleep(0.01)
 
 
-def path_points(path, board_xywh):
-    """格子索引路徑 → 各格中心的螢幕座標。"""
+def path_points(path, board_xywh, team_y=None):
+    """格子索引路徑 → 各格中心的螢幕座標。
+
+    team_y 有值時代表角色珠:先從隊伍欄(同一欄的正上方)按下,再拉進盤面。
+    """
     x, y, w, h = board_xywh
     cw, ch = w / COLS, h / ROWS
-    return [(x + (i % COLS + 0.5) * cw, y + (i // COLS + 0.5) * ch) for i in path]
+    points = [(x + (i % COLS + 0.5) * cw, y + (i // COLS + 0.5) * ch) for i in path]
+    if team_y is not None:
+        points.insert(0, (points[0][0], team_y))
+    return points
 
 
-def max_steps_within_time(cfg):
-    """依速度設定推算時間上限內最多可走幾步(保留 15% 餘裕)。"""
+def max_steps_within_time(cfg, role=False):
+    """依轉珠秒數推算最多可走幾步(保留 10% 餘裕);移動速度不變。"""
     per_step = (cfg["cell_move_ms"] + cfg["cell_pause_ms"]) / 1000
-    usable = cfg["drag_time_limit_s"] * 0.85
-    return max(1, min(int(cfg["max_steps"]), int(usable / max(per_step, 0.001))))
+    holding = (cfg["hold_before_ms"] + cfg["hold_after_ms"]) / 1000
+    steps = int((cfg["drag_time_limit_s"] * 0.9 - holding) / max(per_step, 0.001))
+    return max(1, min(int(cfg["step_cap"]), steps - bool(role)))

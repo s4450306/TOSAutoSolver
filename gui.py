@@ -3,7 +3,7 @@ import logging
 import queue
 import threading
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 
 import cv2
 import numpy as np
@@ -12,10 +12,14 @@ from PIL import Image, ImageTk
 import capture
 import config
 import controller
+import presets
 import solver
 import vision
 from board import CELLS, COLS, ELEMENT_NAMES, ROWS, Cell
 
+SHAPE_CHOICES = ["無"] + list(solver.SHAPE_NAMES.values())
+SHAPE_KEYS = {v: k for k, v in solver.SHAPE_NAMES.items()}
+ROLE_CHOICES = ["無", "1 隊長", "2 隊員", "3 隊員", "4 隊員", "5 隊員", "6 戰友"]
 ELEMENT_COLORS = ["#1e88e5", "#e53935", "#43a047", "#f9a825", "#8e24aa", "#ec407a", "#757575"]
 NAMES = ELEMENT_NAMES + ["?"]
 MODES = [("修正屬性", "element"), ("標記拼圖格", "puzzle"), ("問號珠", "question"),
@@ -32,6 +36,9 @@ class App:
         self.cell_images = None
         self.board_img = None      # 擷取時的盤面原圖
         self.solution = None
+        self.solution_goals = None
+        self.puzzle_cells = set()  # 拼圖格位置,換盤面後保留
+        self.slots = presets.load_all()
         self.marks = {"start": -1, "end": -1}  # 起始盾位置,換盤面後保留
         self.busy = False
         self.revision = 0          # 盤面/條件版本號
@@ -43,7 +50,7 @@ class App:
         controller.HotkeyWatcher(self.cfg["stop_hotkey_vk"], self.emergency_stop).start()
 
         # 依螢幕高度決定格子大小,小螢幕也放得下
-        self.px = max(60, min(92, (root.winfo_screenheight() - 260) // ROWS))
+        self.px = max(60, min(92, (root.winfo_screenheight() - 380) // ROWS))
         root.title("TOS Auto Solver")
         root.report_callback_exception = self.on_tk_error
         root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -97,20 +104,38 @@ class App:
         # 按鈕固定在右欄底部,盾牌區在上方
         btns = ttk.Frame(right)
         btns.pack(side="bottom", fill="x", pady=(6, 0))
-        self.btn_calib = ttk.Button(btns, text="校準盤面區間", command=self.calibrate)
+        row = ttk.Frame(btns)
+        row.pack(fill="x")
+        ttk.Label(row, text="轉珠秒數").pack(side="left")
+        self.seconds_box = ttk.Spinbox(row, from_=2, to=60, increment=0.5, width=5)
+        self.seconds_box.pack(side="left", padx=4)
+        row = ttk.Frame(btns)
+        row.pack(fill="x", pady=2)
+        self.slot_box = ttk.Combobox(row, state="readonly", width=14)
+        self.slot_box.pack(side="left")
+        self.btn_save = ttk.Button(row, text="儲存", width=5, command=self.save_slot)
+        self.btn_load = ttk.Button(row, text="讀取", width=5, command=self.load_slot)
+        self.btn_save.pack(side="left", padx=2)
+        self.btn_load.pack(side="left")
+        top_row = ttk.Frame(btns)
+        self.btn_calib = ttk.Button(top_row, text="校準盤面區間", command=self.calibrate)
         self.btn_capture = ttk.Button(btns, text="1. 擷取並辨識", command=self.capture_board)
         self.btn_solve = ttk.Button(btns, text="2. 分析路徑並預覽", command=self.analyze)
         self.btn_run = ttk.Button(btns, text="3. 開始自動轉珠", command=self.start_drag)
-        for b in (self.btn_calib, self.btn_capture, self.btn_solve, self.btn_run):
+        self.btn_reset = ttk.Button(top_row, text="回復預設值", command=self.reset_defaults)
+        top_row.pack(fill="x", pady=1)
+        self.btn_calib.pack(side="left", expand=True, fill="x")
+        self.btn_reset.pack(side="left", expand=True, fill="x")
+        for b in (self.btn_capture, self.btn_solve, self.btn_run):
             b.pack(fill="x", pady=1)
-        self.btn_reset = ttk.Button(btns, text="回復預設值", command=self.reset_defaults)
-        self.btn_reset.pack(fill="x", pady=1)
         extra = ttk.Frame(btns)
         extra.pack(fill="x")
         ttk.Button(extra, text="清除拼圖格", command=self.clear_puzzle).pack(side="left", expand=True, fill="x")
         ttk.Button(extra, text="清除起終點", command=self.clear_marks).pack(side="left", expand=True, fill="x")
         ttk.Button(extra, text="清除學習樣本", command=self.clear_samples).pack(side="left", expand=True, fill="x")
         self._build_shields(right)
+        self.seconds_box.config(textvariable=self.vars["seconds"])
+        self.refresh_slots(0)
 
         self.status = tk.StringVar()
         ttk.Label(root, textvariable=self.status, relief="sunken", anchor="w",
@@ -119,14 +144,23 @@ class App:
     def _build_shields(self, parent):
         v = self.vars = {
             "combo_mode": tk.StringVar(value="max"), "combo_exact": tk.StringVar(value="5"),
-            "enh_five": tk.BooleanVar(), "shape": tk.StringVar(value="無"),
-            "shape_elem": tk.StringVar(value="任意"),
-            "cross1": tk.StringVar(value="無"), "cross2": tk.StringVar(value="無"),
-            "cross_exact": tk.BooleanVar(), "puzzle": tk.BooleanVar(),
-            "puzzle_same": tk.BooleanVar(), "puzzle_group": tk.BooleanVar(),
-            "avoid": tk.BooleanVar(value=True),
             "count_op": tk.StringVar(value="不限"), "count_n": tk.StringVar(value="15"),
+            "enh_five": tk.BooleanVar(),
+            "shape1": tk.StringVar(value="無"), "shape2": tk.StringVar(value="無"),
+            "elem1": tk.StringVar(value="任意"), "elem2": tk.StringVar(value="任意"),
+            "shape_exact": tk.BooleanVar(), "puzzle": tk.BooleanVar(),
+            "puzzle_same": tk.BooleanVar(), "puzzle_group": tk.BooleanVar(),
+            "role": tk.StringVar(value="無"), "role_elem": tk.StringVar(value="水"),
+            "role_clear": tk.BooleanVar(value=True), "avoid": tk.BooleanVar(value=True),
+            "seconds": tk.StringVar(value="4.5"),
         }
+        book = ttk.Notebook(parent)
+        book.pack(fill="x")
+        page1, page2 = ttk.Frame(book, padding=2), ttk.Frame(book, padding=2)
+        book.add(page1, text="首消盾")
+        book.add(page2, text="形狀 / 拼圖 / 角色")
+        self.summary = ttk.Label(parent, text="", wraplength=230, justify="left")
+        parent = page1
         box = ttk.LabelFrame(parent, text="首消 Combo / 粒數盾", padding=3)
         box.pack(fill="x")
         combo_row, count_row = ttk.Frame(box), ttk.Frame(box)
@@ -163,24 +197,19 @@ class App:
         ttk.Checkbutton(grid, text="五色強化", variable=v["enh_five"]).grid(
             row=5, column=0, columnspan=4, sticky="w")
 
-        box = ttk.LabelFrame(parent, text="指定形狀", padding=3)
+        parent = page2
+        box = ttk.LabelFrame(parent, text="形狀盾(可選 1 或 2 組)", padding=3)
         box.pack(fill="x")
-        ttk.Combobox(box, state="readonly", width=8, textvariable=v["shape"],
-                     values=["無", "五連珠", "橫排"]).pack(side="left")
-        ttk.Label(box, text=" 屬性").pack(side="left")
-        ttk.Combobox(box, state="readonly", width=6, textvariable=v["shape_elem"],
-                     values=["任意"] + ELEMENT_NAMES).pack(side="left")
-
-        box = ttk.LabelFrame(parent, text="十字盾(可選 1 或 2 組)", padding=3)
-        box.pack(fill="x")
-        row = ttk.Frame(box)
-        row.pack(anchor="w")
-        for title, key in (("第1組", "cross1"), ("第2組", "cross2")):
-            ttk.Label(row, text=title).pack(side="left")
-            ttk.Combobox(row, state="readonly", width=5, textvariable=v[key],
-                         values=["無", "任意"] + ELEMENT_NAMES).pack(side="left", padx=(2, 8))
-        ttk.Checkbutton(box, text="十字須剛好 5 顆(不可多連)",
-                        variable=v["cross_exact"]).pack(anchor="w")
+        for number in (1, 2):
+            row = ttk.Frame(box)
+            row.pack(anchor="w")
+            ttk.Label(row, text=f"第{number}組").pack(side="left")
+            ttk.Combobox(row, state="readonly", width=7, textvariable=v[f"shape{number}"],
+                         values=SHAPE_CHOICES).pack(side="left", padx=2)
+            ttk.Combobox(row, state="readonly", width=5, textvariable=v[f"elem{number}"],
+                         values=["任意"] + ELEMENT_NAMES).pack(side="left")
+        ttk.Checkbutton(box, text="須剛好該形狀(不可多連)",
+                        variable=v["shape_exact"]).pack(anchor="w")
 
         box = ttk.LabelFrame(parent, text="純拼圖盾(先在盤面標記格子)", padding=3)
         box.pack(fill="x")
@@ -190,10 +219,24 @@ class App:
         ttk.Checkbutton(parent, text="干擾珠避讓/鎖定(冰凍、風化)",
                         variable=v["avoid"]).pack(anchor="w", pady=2)
 
+        box = ttk.LabelFrame(parent, text="角色珠(停下位置用「終點」指定)", padding=3)
+        box.pack(fill="x")
+        row = ttk.Frame(box)
+        row.pack(anchor="w")
+        ttk.Combobox(row, state="readonly", width=7, textvariable=v["role"],
+                     values=ROLE_CHOICES).pack(side="left")
+        ttk.Label(row, text=" 屬性").pack(side="left")
+        ttk.Combobox(row, state="readonly", width=4, textvariable=v["role_elem"],
+                     values=ELEMENT_NAMES).pack(side="left")
+        ttk.Checkbutton(box, text="角色珠須首消", variable=v["role_clear"]).pack(anchor="w")
+        ttk.Button(box, text="校準角色位置", command=self.calibrate_team).pack(anchor="w")
+
+        self.summary.pack(anchor="w", pady=2)
         self.flag_vars = self.require_vars + self.clear_vars + self.forbid_vars + self.enh_vars
         self.defaults = {key: var.get() for key, var in v.items()}
         for var in list(v.values()) + self.flag_vars:
             var.trace_add("write", lambda *_: self.invalidate())
+        self.vars["seconds"].set(f'{self.cfg["drag_time_limit_s"]:g}')
 
     def read_goals(self):
         v = self.vars
@@ -217,20 +260,115 @@ class App:
             if not 0 <= count_n <= 30:
                 raise ValueError("首消粒數請輸入 0~30 的整數。")
 
-        elem = v["shape_elem"].get()
+        shapes = tuple(
+            (SHAPE_KEYS[v[f"shape{n}"].get()],
+             ELEMENT_NAMES.index(v[f"elem{n}"].get()) if v[f"elem{n}"].get() in ELEMENT_NAMES else -1)
+            for n in (1, 2) if v[f"shape{n}"].get() in SHAPE_KEYS)
+        role = v["role"].get()
         return solver.Goals(
             combo_mode=v["combo_mode"].get(), combo_exact=exact,
             require_elements=picked(self.require_vars), clear_elements=picked(self.clear_vars),
-            enhanced_elements=picked(self.enh_vars), forbid_elements=picked(self.forbid_vars), enhanced_five=v["enh_five"].get(),
-            shape={"無": "", "五連珠": "line5", "橫排": "row"}[v["shape"].get()],
-            shape_element=ELEMENT_NAMES.index(elem) if elem in ELEMENT_NAMES else -1,
-            crosses=tuple(ELEMENT_NAMES.index(n) if n in ELEMENT_NAMES else -1
-                          for n in (v["cross1"].get(), v["cross2"].get()) if n != "無"),
-            cross_exact=v["cross_exact"].get(),
+            enhanced_elements=picked(self.enh_vars), forbid_elements=picked(self.forbid_vars),
+            enhanced_five=v["enh_five"].get(), shapes=shapes, shape_exact=v["shape_exact"].get(),
             start_cell=self.marks["start"], end_cell=self.marks["end"],
             count_op=count_op, count_n=count_n,
+            role_col=ROLE_CHOICES.index(role) - 1 if role in ROLE_CHOICES else -1,
+            role_element=ELEMENT_NAMES.index(v["role_elem"].get()),
+            role_clear=v["role_clear"].get(),
             puzzle=v["puzzle"].get(), puzzle_same_element=v["puzzle_same"].get(),
             puzzle_single_group=v["puzzle_group"].get(), avoid_interference=v["avoid"].get())
+
+    def read_seconds(self):
+        try:
+            seconds = float(self.vars["seconds"].get())
+        except ValueError:
+            seconds = 0
+        if not 2 <= seconds <= 60:
+            raise ValueError("轉珠秒數請輸入 2~60。")
+        return seconds
+
+    def update_summary(self):
+        """列出已啟用的條件,避免在另一個分頁的設定被忘記。"""
+        v = self.vars
+        on = []
+        if v["combo_mode"].get() == "exact":
+            on.append("剛好C")
+        if v["count_op"].get() != "不限":
+            on.append("粒數")
+        for title, flags in (("兼消", self.require_vars), ("全消", self.clear_vars),
+                             ("禁消", self.forbid_vars), ("強化", self.enh_vars)):
+            if any(f.get() for f in flags):
+                on.append(title)
+        if v["enh_five"].get():
+            on.append("五色強化")
+        on += [v[f"shape{n}"].get() for n in (1, 2) if v[f"shape{n}"].get() != "無"]
+        if v["puzzle"].get():
+            on.append("拼圖")
+        if v["role"].get() != "無":
+            on.append("角色珠")
+        if self.marks["start"] >= 0:
+            on.append("起點")
+        if self.marks["end"] >= 0:
+            on.append("終點")
+        self.summary.config(text="已啟用:" + ("、".join(on) or "無"))
+
+    # ------------------------------------------------------------ 設定槽
+    def refresh_slots(self, current):
+        names = [f"{i + 1:02d} {s['name'] if s else '(空)'}" for i, s in enumerate(self.slots)]
+        self.slot_box.config(values=names)
+        self.slot_box.current(current)
+
+    def save_slot(self):
+        index = self.slot_box.current()
+        old = self.slots[index]
+        name = simpledialog.askstring("儲存設定", f"第 {index + 1} 組的名稱:", parent=self.root,
+                                      initialvalue=old["name"] if old else f"設定{index + 1}")
+        if not name or not name.strip():
+            return
+        if old and not messagebox.askyesno("覆蓋", f"要覆蓋「{old['name']}」嗎?"):
+            return
+        slots = list(self.slots)
+        slots[index] = {
+            "name": name.strip()[:20],
+            "vars": {key: var.get() for key, var in self.vars.items()},
+            "flags": [var.get() for var in self.flag_vars],
+            "marks": dict(self.marks),
+            "puzzle": sorted(self.puzzle_cells),
+        }
+        try:
+            presets.save_all(slots)
+        except OSError as e:
+            messagebox.showwarning("無法儲存", f"presets.json 寫入失敗:{e}")
+            return
+        self.slots = slots
+        self.refresh_slots(index)
+        self.set_status(f"已儲存到第 {index + 1} 組")
+
+    def load_slot(self):
+        index = self.slot_box.current()
+        item = self.slots[index]
+        if not item:
+            messagebox.showinfo("空的設定", "這一組還沒有儲存任何設定。")
+            return
+        self.reset_defaults()
+        saved = item.get("vars", {})
+        for key, var in self.vars.items():
+            # 型別不符的欄位略過,保持預設
+            if key in saved and isinstance(saved[key], type(self.defaults[key])):
+                var.set(saved[key])
+        flags = item.get("flags", [])
+        if len(flags) == len(self.flag_vars):
+            for var, value in zip(self.flag_vars, flags):
+                var.set(bool(value))
+        for key in self.marks:
+            value = item.get("marks", {}).get(key, -1)
+            self.marks[key] = value if isinstance(value, int) and -1 <= value < CELLS else -1
+        self.puzzle_cells = {i for i in item.get("puzzle", []) if i in range(CELLS)}
+        for i, cell in enumerate(self.cells or []):
+            cell.puzzle = i in self.puzzle_cells
+        self.invalidate()
+        self.redraw()
+        self.set_status(f"已讀取第 {index + 1} 組「{item['name']}」")
 
     # ------------------------------------------------------------ 狀態
     def set_status(self, text):
@@ -245,6 +383,7 @@ class App:
     def invalidate(self):
         """盤面或條件變更後,舊路徑作廢。"""
         self.revision += 1
+        self.update_summary()
         if self.solution:
             self.solution = None
             self.result_label.config(text="條件或盤面已變更,請重新分析。")
@@ -255,6 +394,8 @@ class App:
         def state(on):
             return "normal" if on and not self.busy else "disabled"
         self.btn_reset.config(state=state(True))
+        self.btn_save.config(state=state(True))
+        self.btn_load.config(state=state(True))
         self.btn_calib.config(state=state(True))
         self.btn_capture.config(state=state(True))
         # 尚未擷取時保持可按,點擊後以提示窗說明;有低信心格時停用
@@ -395,9 +536,44 @@ class App:
         top.focus_force()
         top.grab_set()
 
+    def calibrate_team(self):
+        """點一下隊伍欄任一角色圖示的中心,記下高度。"""
+        try:
+            _, _, img = capture.grab_client(self.cfg["window_titles"])
+        except capture.CaptureError as e:
+            messagebox.showwarning("無法校準", str(e))
+            return
+        h, w = img.shape[:2]
+        scale = min(1.0, (self.root.winfo_screenheight() - 160) / h,
+                    (self.root.winfo_screenwidth() - 80) / w)
+        view = cv2.resize(img, (int(w * scale), int(h * scale)))
+        top = tk.Toplevel(self.root)
+        top.title("點一下任一角色圖示的中心,Esc 取消")
+        photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(view, cv2.COLOR_BGR2RGB)))
+        cv = tk.Canvas(top, width=view.shape[1], height=view.shape[0], cursor="crosshair")
+        cv.pack()
+        cv.create_image(0, 0, anchor="nw", image=photo)
+        cv.image = photo
+
+        def click(e):
+            self.cfg["team_row_ratio"] = min(max(e.y / view.shape[0], 0.0), 1.0)
+            try:
+                config.save_config(self.cfg)
+            except OSError as err:
+                messagebox.showwarning("無法儲存", f"config.json 寫入失敗:{err}", parent=top)
+            top.destroy()
+            self.set_status("角色位置校準完成")
+
+        cv.bind("<Button-1>", click)
+        top.bind("<Escape>", lambda _: top.destroy())
+        top.lift()
+        top.focus_force()
+        top.grab_set()
+
     def _grab_board(self):
         hwnd, rect, _ = capture.grab_client(self.cfg["window_titles"])
         area = capture.board_rect(rect, self.cfg["board_roi"])
+        self.client_area = rect
         return hwnd, area, capture.grab(*area)
 
     def capture_board(self):
@@ -414,10 +590,9 @@ class App:
         self.load_board(img)
 
     def load_board(self, img):
-        puzzle = [c.puzzle for c in self.cells] if self.cells else [False] * CELLS
         cells, images = vision.recognize(img, self.cfg, self.store)
-        for cell, mark in zip(cells, puzzle):
-            cell.puzzle = mark
+        for i, cell in enumerate(cells):
+            cell.puzzle = i in self.puzzle_cells
         self.board_img, self.cells, self.cell_images = img, cells, images
         self.solution = None
         self.result_label.config(text="")
@@ -455,6 +630,7 @@ class App:
             cell.confirmed = cell.edited = True
         elif mode == "puzzle":
             cell.puzzle = not cell.puzzle
+            self.puzzle_cells ^= {index}
         else:
             # 特殊狀態切換;不會代替「屬性確認」
             setattr(cell, mode, not getattr(cell, mode))
@@ -465,6 +641,7 @@ class App:
         self.set_status(f"信心度過低待修正({len(low)} 格)" if low else "辨識完成")
 
     def clear_puzzle(self):
+        self.puzzle_cells.clear()
         for cell in self.cells or []:
             cell.puzzle = False
         self.invalidate()
@@ -482,6 +659,7 @@ class App:
         for var in self.flag_vars:
             var.set(False)
         self.marks = {"start": -1, "end": -1}
+        self.puzzle_cells.clear()
         for cell in self.cells or []:
             cell.puzzle = cell.electric = False
         self.mode.set("element")
@@ -504,6 +682,7 @@ class App:
             return
         try:
             goals = self.read_goals()
+            seconds = self.read_seconds()
         except ValueError as e:
             messagebox.showwarning("輸入錯誤", str(e))
             return
@@ -514,8 +693,9 @@ class App:
         except OSError:
             logging.exception("學習樣本寫入失敗")
         evaluator = solver.Evaluator(self.cells, goals)
-        if any(i >= 0 and evaluator.blocked >> i & 1 for i in (goals.start_cell, goals.end_cell)):
-            messagebox.showwarning("無法分析", "起點或終點是冰凍/風化珠,請確認標記。")
+        blocked = evaluator.forbidden_marks()
+        if blocked:
+            messagebox.showwarning("無法分析", "、".join(blocked) + "是不能碰的珠子(電擊/冰凍/風化)。")
             return
         warns = evaluator.warnings()
         if warns and not messagebox.askyesno(
@@ -523,20 +703,25 @@ class App:
             return
         cfg = self.cfg
         cells = self.cells
+        if seconds != cfg["drag_time_limit_s"]:
+            cfg["drag_time_limit_s"] = seconds
+            try:
+                config.save_config(cfg)
+            except OSError:
+                logging.exception("轉珠秒數儲存失敗")
+        steps = controller.max_steps_within_time(cfg, goals.role_col >= 0)
+        # 路徑越長,給搜尋越多時間
+        budget = max(cfg["search_time_limit"], min(45.0, steps * 0.2))
         self.stop_event.clear()
         self.solution = None
         self.redraw()
-        self.set_status("分析路徑中…")
+        self.set_status(f"分析路徑中…最多 {steps} 步,最久約 {budget:.0f} 秒(F12 中止)")
         revision = self.revision
-        search_cfg = dict(cfg)
-        if goals.crosses or goals.count_op or goals.end_cell >= 0:  # 這些盾常需較長路徑
-            search_cfg["max_steps"] = max(cfg["max_steps"], 50)
-        self.run_worker("solved", lambda: (revision, solver.solve(
-            cells, goals, int(cfg["beam_width"]), controller.max_steps_within_time(search_cfg),
-            cfg["search_time_limit"], self.stop_event)))
+        self.run_worker("solved", lambda: (revision, goals, solver.solve(
+            cells, goals, int(cfg["beam_width"]), steps, budget, self.stop_event)))
 
     def on_solved(self, result):
-        revision, sol = result
+        revision, goals, sol = result
         if revision != self.revision:
             self.set_status("分析期間條件已變更,請重新分析")
             return
@@ -544,10 +729,13 @@ class App:
             self.set_status("分析已中止或沒有可走的路徑")
             return
         self.solution = sol
+        self.solution_goals = goals
         self.view.set("path")
         self.refresh_buttons()
         lines = [f"預估步數:{sol.steps}    首消 Combo:{sol.combos}    搜尋耗時:{sol.elapsed:.1f} 秒"]
         lines.append("盾牌:" + ("  ".join(f"{'✓' if ok else '✗'} {n}" for n, ok in sol.status) or "未勾選"))
+        if goals.role_col >= 0:
+            lines.append(f"起手:把第 {goals.role_col + 1} 位角色往下拉進盤面(S 點)")
         self.result_label.config(text="\n".join(lines))
         self.redraw()
         self.set_status("分析完成,請確認路徑後再按開始")
@@ -565,6 +753,11 @@ class App:
         if failed and not messagebox.askyesno(
                 "有盾牌未達成", "未達成:" + "、".join(failed) + "\n仍要轉珠嗎?"):
             return
+        goals = self.solution_goals
+        role = goals.role_col >= 0
+        if role and self.cfg["team_row_ratio"] is None:
+            messagebox.showinfo("尚未校準", "使用角色珠前,請先按「校準角色位置」。")
+            return
         self.stop_event.clear()
         reference = self.board_img
         cfg = self.cfg
@@ -577,7 +770,11 @@ class App:
                      zip(vision.split_cells(now), vision.split_cells(reference))]
             if sum(d > cfg["verify_cell_diff"] for d in diffs) > cfg["verify_max_changed"]:
                 raise RuntimeError("畫面與擷取時不同,請重新擷取並分析。")
-            points = controller.path_points(sol.path, area)
+            team_y = None
+            if role:
+                _, top, _, height = self.client_area
+                team_y = top + cfg["team_row_ratio"] * height
+            points = controller.path_points(sol.path, area, team_y)
             if not capture.is_foreground(hwnd) or \
                     not all(capture.is_on_window(hwnd, x, y) for x, y in points):
                 raise RuntimeError("模擬器不在最上層或被其他視窗遮住,請移開後再試。")
@@ -600,9 +797,13 @@ class App:
         board_img, cells = self.board_img, self.cells
         if final:  # 依路徑重排每一格影像與狀態
             order = solver.final_order(self.solution.path)
-            board_img = np.vstack([np.hstack([self.cell_images[order[r * COLS + c]]
+            goals = self.solution_goals
+            images = list(self.cell_images)
+            if goals.role_col >= 0:  # 角色珠沒有盤面影像,畫一顆代替
+                images[self.solution.path[0]] = self.role_image(goals.role_element)
+            board_img = np.vstack([np.hstack([images[order[r * COLS + c]]
                                               for c in range(COLS)]) for r in range(ROWS)])
-            cells = solver.apply_path(self.cells, self.solution.path)
+            cells = solver.apply_path(self.cells, self.solution.path, goals)
         rgb = cv2.cvtColor(board_img, cv2.COLOR_BGR2RGB)
         rgb = cv2.resize(rgb, (COLS * px, ROWS * px))
         self.photo = ImageTk.PhotoImage(Image.fromarray(rgb))
@@ -640,10 +841,21 @@ class App:
         elif self.solution:
             self.draw_path(self.solution.path)
 
+    def role_image(self, element):
+        size = vision.SIZE
+        img = np.full((size, size, 3), 30, np.uint8)
+        rgb = ELEMENT_COLORS[element]
+        color = tuple(int(rgb[i:i + 2], 16) for i in (5, 3, 1))  # BGR
+        cv2.circle(img, (size // 2, size // 2), size // 2 - 4, color, -1)
+        cv2.circle(img, (size // 2, size // 2), size // 2 - 4, (255, 255, 255), 3)
+        return img
+
     def draw_matches(self, cells):
         """完成畫面:框出首消的每組 Combo 並編號,其餘格子調暗。"""
         cv, px = self.canvas, self.px
         groups = solver.find_groups(solver.Evaluator(cells, solver.Goals()).start_masks)
+        goals = self.solution_goals
+        shaped = set(solver.match_shapes(groups, goals.shapes, goals.shape_exact).values())
         cleared = 0
         for _, mask in groups:
             cleared |= mask
@@ -654,8 +866,7 @@ class App:
                                     outline="")
         for number, (_, mask) in enumerate(groups, 1):
             members = [i for i in range(CELLS) if mask >> i & 1]
-            cross = any(p & mask == p for p in solver.CROSSES)
-            color = "#ffeb3b" if cross else "white"  # 十字組用黃框
+            color = "#ffeb3b" if number - 1 in shaped else "white"  # 形狀盾組用黃框
             for i in members:
                 r, c = divmod(i, COLS)
                 x, y = c * px + 3, r * px + 3
@@ -668,9 +879,14 @@ class App:
                     if outside:
                         cv.create_line(*line, fill=color, width=4)
             r, c = divmod(members[0], COLS)
-            label = f"{number} 十" if cross else str(number)
+            label = str(number)
+            if number - 1 in shaped:
+                for name, _ in goals.shapes:
+                    if any(p & mask == p for p in solver.SHAPES[name]):
+                        label = f"{number} {solver.SHAPE_NAMES[name]}"
+                        break
             x, y = (c + 0.5) * px, (r + 0.5) * px
-            cv.create_oval(x - 18, y - 14, x + 18, y + 14, fill="black", outline="white", width=2)
+            cv.create_oval(x - 26, y - 14, x + 26, y + 14, fill="black", outline="white", width=2)
             cv.create_text(x, y, text=label, fill="white", font=("Arial", 12, "bold"))
 
     def draw_path(self, path):

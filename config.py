@@ -22,6 +22,8 @@ DEFAULTS = {
     "window_titles": ["雷電模擬器", "雷电模拟器", "LDPlayer"],
     # 盤面位置:相對於模擬器視窗內容區的比例 [x, y, w, h];None 代表尚未校準
     "board_roi": None,
+    # 隊伍欄角色圖示的高度(相對視窗內容區);使用角色珠前需校準
+    "team_row_ratio": None,
     # --- 辨識 ---
     "confidence_threshold": 0.60,
     "template_accept": 0.82,
@@ -37,7 +39,7 @@ DEFAULTS = {
     },
     # --- 搜尋 ---
     "beam_width": 1500,
-    "max_steps": 35,
+    "step_cap": 200,            # 路徑步數的絕對上限(實際由轉珠秒數決定)
     "search_time_limit": 6.0,
     # --- 滑動控制 ---
     "cell_move_ms": 55,         # 移動一格所需時間
@@ -45,7 +47,7 @@ DEFAULTS = {
     "move_substeps": 6,         # 每格插值點數
     "hold_before_ms": 120,      # 按下後停頓(確保遊戲抓起珠子)
     "hold_after_ms": 60,        # 放開前停頓
-    "drag_time_limit_s": 4.5,   # 拖曳總時間上限,請小於遊戲轉珠時間
+    "drag_time_limit_s": 4.5,   # 轉珠秒數(介面可調),路徑長度依此計算
     "stop_hotkey_vk": 123,      # 123 = F12
     # 轉珠前重新截圖比對:單格平均色差門檻 / 允許超標格數
     "verify_cell_diff": 30,
@@ -78,6 +80,9 @@ def load_config() -> dict:
     if roi is not None and not (isinstance(roi, list) and len(roi) == 4
                                 and all(isinstance(v, (int, float)) and 0 <= v <= 1 for v in roi)):
         cfg["board_roi"] = None  # 座標格式錯誤 → 視為未校準
+    ratio = cfg["team_row_ratio"]
+    if ratio is not None and not (isinstance(ratio, (int, float)) and 0 <= ratio <= 1):
+        cfg["team_row_ratio"] = None
     return cfg
 
 

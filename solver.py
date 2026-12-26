@@ -5,8 +5,9 @@
 """
 import time
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 
-from board import CELLS, COLS, ELEMENT_NAMES, ROWS
+from board import CELLS, COLS, ELEMENT_NAMES, ROWS, UNKNOWN, Cell
 
 FULL = (1 << CELLS) - 1
 _COL0 = sum(1 << (r * COLS) for r in range(ROWS))
@@ -24,36 +25,57 @@ def popcount(x):
     return x.bit_count()
 
 
+def _box_shapes(offsets):
+    """把 3x3 內的圖形旋轉 4 個方向,平移到盤面所有位置。"""
+    found = []
+    for _ in range(4):
+        for r in range(ROWS - 2):
+            for c in range(COLS - 2):
+                mask = sum(bit(r + y, c + x) for y, x in offsets)
+                if mask not in found:
+                    found.append(mask)
+        offsets = [(x, 2 - y) for y, x in offsets]  # 順時針轉 90 度
+    return found
+
+
 def _build_shapes():
     row = [sum(bit(r, c) for c in range(COLS)) for r in range(ROWS)]
     line5 = [sum(bit(r, c + i) for i in range(5)) for r in range(ROWS) for c in range(COLS - 4)]
     line5 += [sum(bit(r + i, c) for i in range(5)) for r in range(ROWS - 4) for c in range(COLS)]
-    cross = [bit(r, c) | bit(r - 1, c) | bit(r + 1, c) | bit(r, c - 1) | bit(r, c + 1)
-             for r in range(1, ROWS - 1) for c in range(1, COLS - 1)]
-    return {"row": row, "line5": line5, "cross": cross}
+    return {
+        "cross": _box_shapes([(0, 1), (1, 0), (1, 1), (1, 2), (2, 1)]),
+        "t": _box_shapes([(0, 0), (0, 1), (0, 2), (1, 1), (2, 1)]),
+        "l": _box_shapes([(0, 0), (1, 0), (2, 0), (2, 1), (2, 2)]),
+        "line5": line5,
+        "row": row,
+    }
 
 
 SHAPES = _build_shapes()
-SHAPE_NAMES = {"row": "橫排", "line5": "五連珠", "cross": "十字"}
+SHAPE_NAMES = {"cross": "十字", "t": "T字", "l": "L字", "line5": "五連珠", "row": "橫排"}
 
 
 def _dilate(m):
     return m | ((m & _NOT_LAST) << 1) | ((m & _NOT_FIRST) >> 1) | (m << COLS) | (m >> COLS)
 
 
-CROSSES = SHAPES["cross"]
-# 可同時存在的兩個十字位置 (a, b, 是否相鄰);相鄰時兩者必須不同屬性,否則會併成 1 組
-CROSS_PAIRS = [(a, b, bool(_dilate(p) & q))
-               for a, p in enumerate(CROSSES) for b, q in enumerate(CROSSES)
-               if a != b and not p & q]
+@lru_cache(maxsize=None)
+def shape_pairs(first, second):
+    """可同時存在的兩個圖形位置 {(a, b): 是否相鄰};相鄰且同屬會併成 1 組。"""
+    return {(a, b): bool(_dilate(p) & q)
+            for a, p in enumerate(SHAPES[first]) for b, q in enumerate(SHAPES[second])
+            if not p & q}
 
 
-def match_crosses(groups, wanted, exact):
-    """十字盾:回傳 {條件序號: 組別序號},一組 Combo 只能抵一個十字。"""
+def match_shapes(groups, wanted, exact):
+    """形狀盾:回傳 {條件序號: 組別序號},一組 Combo 只能抵一個形狀。
+
+    wanted 為 ((形狀, 屬性), ...),屬性 -1 代表任意,最多 2 個。
+    """
     fits = [[k for k, (elem, grp) in enumerate(groups)
              if (want < 0 or elem == want)
-             and any(grp == p if exact else p & grp == p for p in CROSSES)]
-            for want in wanted]
+             and any(grp == p if exact else p & grp == p for p in SHAPES[name])]
+            for name, want in wanted]
     if len(wanted) == 2:
         for a in fits[0]:
             for b in fits[1]:
@@ -65,21 +87,27 @@ def match_crosses(groups, wanted, exact):
     return {}
 
 
-def cross_progress(masks, wanted):
-    """距離排出指定十字還有多遠(0~1),讓搜尋有方向可循。"""
-    counts = []  # counts[條件][位置] = (顆數, 屬性)
-    for want in wanted:
+def shape_progress(masks, wanted):
+    """距離排出指定形狀還有多遠(0~1),讓搜尋有方向可循。"""
+    ranked = []  # 每個條件取最接近的幾個位置 [(顆數, 屬性, 位置序號)]
+    for name, want in wanted:
         elems = range(6) if want < 0 else (want,)
-        counts.append([max((popcount(p & masks[e]), e) for e in elems) for p in CROSSES])
+        scores = [max((popcount(p & masks[e]), e) for e in elems) + (i,)
+                  for i, p in enumerate(SHAPES[name])]
+        scores.sort(reverse=True)
+        ranked.append(scores[:8])
+    sizes = [popcount(SHAPES[name][0]) for name, _ in wanted]
     if len(wanted) == 1:
-        return max(n for n, _ in counts[0]) / 5
-    best = 0
-    for a, b, touching in CROSS_PAIRS:
-        (n1, e1), (n2, e2) = counts[0][a], counts[1][b]
-        total = n1 + n2 - (2 if touching and e1 == e2 else 0)
-        if total > best:
-            best = total
-    return best / 10
+        return ranked[0][0][0] / sizes[0]
+    pairs = shape_pairs(wanted[0][0], wanted[1][0])
+    best = max(ranked[0][0][0], ranked[1][0][0])
+    for n1, e1, a in ranked[0]:
+        for n2, e2, b in ranked[1]:
+            touching = pairs.get((a, b))
+            if touching is not None:
+                total = n1 + n2 - (2 if touching and e1 == e2 else 0)
+                best = max(best, total)
+    return best / sum(sizes)
 
 
 def _lines_through():
@@ -121,8 +149,7 @@ def find_groups(masks):
         while matched:
             group = matched & -matched
             while True:
-                grown = (group | ((group & _NOT_LAST) << 1) | ((group & _NOT_FIRST) >> 1)
-                         | (group << COLS) | (group >> COLS)) & matched
+                grown = _dilate(group) & matched
                 if grown == group:
                     break
                 group = grown
@@ -140,10 +167,8 @@ class Goals:
     clear_elements: set = field(default_factory=set)     # 首消清光:剩 0
     enhanced_elements: set = field(default_factory=set)  # 需消到該屬性強化珠
     enhanced_five: bool = False               # 五色強化
-    shape: str = ""                           # "", "row", "line5"
-    shape_element: int = -1                   # -1 = 任意
-    crosses: tuple = ()                       # 十字盾,最多 2 個屬性;-1 = 任意
-    cross_exact: bool = False                 # 十字組須剛好 5 顆
+    shapes: tuple = ()                        # 形狀盾,最多 2 個 (形狀, 屬性;-1=任意)
+    shape_exact: bool = False                 # 該組須剛好等於形狀
     puzzle: bool = False
     puzzle_same_element: bool = False
     puzzle_single_group: bool = False
@@ -153,6 +178,9 @@ class Goals:
     end_cell: int = -1          # 起始盾:指定終點(放手)格,-1 = 不限
     count_op: str = ""          # 首消粒數盾:"", ">=", "==", "<="
     count_n: int = 0
+    role_col: int = -1          # 角色珠:第幾位角色(0~5 = 盤面欄),-1 = 不使用
+    role_element: int = 0
+    role_clear: bool = True     # 角色珠必須首消
 
 
 COUNT_LABELS = {">=": "至少", "==": "剛好", "<=": "至多"}
@@ -172,28 +200,47 @@ class Evaluator:
                 masks[ENH] |= 1 << i
             if c.electric:
                 masks[ELEC] |= 1 << i
+        # 電擊珠:路徑一律不可碰;冰凍/風化依開關
+        self.blocked = masks[ELEC]
+        if goals.avoid_interference:
+            self.blocked |= sum(1 << i for i, c in enumerate(cells) if c.frozen or c.weathered)
+        if goals.role_col >= 0:  # 角色珠從第一列進場,原本那顆被移除
+            keep = ~(1 << goals.role_col)
+            masks = [m & keep for m in masks]
+            masks[goals.role_element] |= 1 << goals.role_col
         self.start_masks = tuple(masks)
         self.puzzle_mask = sum(1 << i for i, c in enumerate(cells) if c.puzzle)
-        self.blocked = 0
-        if goals.avoid_interference:
-            self.blocked = sum(1 << i for i, c in enumerate(cells) if c.frozen or c.weathered)
+
+    def forbidden_marks(self):
+        """回傳不能走到卻被指定為起點/終點/進場點的格子名稱。"""
+        g = self.goals
+        entry = g.role_col if g.role_col >= 0 else g.start_cell
+        return [f"{name}({cell_name(i)})" for name, i in (("起點", entry), ("終點", g.end_cell))
+                if i >= 0 and self.blocked >> i & 1]
 
     def warnings(self):
         """找出「理論上不可能達成」的條件,事先提醒。"""
         g, m, out = self.goals, self.start_masks, []
         wanted = g.require_elements | g.clear_elements | g.enhanced_elements
         wanted |= set(range(5)) if g.enhanced_five else set()
-        wanted |= {e for e in g.crosses if e >= 0}
-        if g.shape and g.shape_element >= 0:
-            wanted.add(g.shape_element)
+        wanted |= {e for _, e in g.shapes if e >= 0}
         wanted |= {e for e in range(6) if m[ELEC] & m[e]}
+        if g.role_col >= 0 and g.role_clear:
+            wanted.add(g.role_element)
         for e in sorted(wanted & g.forbid_elements):
-            out.append(f"{ELEMENT_NAMES[e]}珠設為禁消,但其他條件(或電擊珠)需要消除它")
-        if m[ELEC] & m[6]:
+            out.append(f"{ELEMENT_NAMES[e]}珠設為禁消,但其他條件需要消除它")
+        if g.role_col >= 0 and g.start_cell >= 0:
+            out.append("使用角色珠時由角色起手,「起點」標記會被忽略")
+        if m[ELEC] & m[UNKNOWN]:
             out.append("有電擊珠屬性未知,無法消除")
         for e in range(6):
             if m[ELEC] & m[e] and popcount(m[e]) < 3:
                 out.append(f"電擊{ELEMENT_NAMES[e]}珠無法消除({ELEMENT_NAMES[e]}珠不足 3 顆)")
+        for i in range(CELLS):
+            if m[ELEC] >> i & 1:  # 每條 3 連線上,不能動的格子顏色都要相同
+                e = next((e for e in range(6) if m[e] >> i & 1), None)
+                if e is not None and all(line & self.blocked & ~m[e] for line in LINES[i]):
+                    out.append(f"{cell_name(i)}的電擊珠被鎖定格擋住,無法消除")
         if g.count_op in (">=", "=="):
             usable = sum(popcount(m[e]) for e in range(6) if popcount(m[e]) >= 3)
             if g.count_n > usable:
@@ -208,27 +255,24 @@ class Evaluator:
         for e in sorted(enh):
             if not m[e] & m[ENH]:
                 out.append(f"盤面沒有{ELEMENT_NAMES[e]}強化珠")
-        if g.shape:
-            size = popcount(SHAPES[g.shape][0])
-            elems = range(6) if g.shape_element < 0 else [g.shape_element]
-            if all(popcount(m[e]) < size for e in elems):
-                out.append(f"珠數不足,無法排出{SHAPE_NAMES[g.shape]}")
-        if g.crosses:
+        if g.shapes:
             need = [0] * 6
-            for e in g.crosses:
+            for name, e in g.shapes:
+                size = popcount(SHAPES[name][0])
                 if e >= 0:
-                    need[e] += 5
+                    need[e] += size
+                elif all(popcount(m[k]) < size for k in range(6)):
+                    out.append(f"珠數不足,無法排出{SHAPE_NAMES[name]}")
             for e in range(6):
                 if need[e] > popcount(m[e]):
-                    out.append(f"十字盾需要 {need[e]} 顆{ELEMENT_NAMES[e]}珠,盤面只有 {popcount(m[e])} 顆")
-            if sum(popcount(m[e]) // 5 for e in range(6)) < len(g.crosses):
-                out.append("可用珠數不足以排出指定數量的十字")
+                    out.append(f"形狀盾需要 {need[e]} 顆{ELEMENT_NAMES[e]}珠,"
+                               f"盤面只有 {popcount(m[e])} 顆")
         if g.puzzle and not self.puzzle_mask:
             out.append("已勾選拼圖盾,但尚未標記任何拼圖格")
         return out
 
-    def evaluate(self, masks, detail=False):
-        """回傳 (分數, combos, 盾牌狀態清單)。detail=False 時狀態清單為空。"""
+    def evaluate(self, masks, detail=False, pos=-1):
+        """回傳 (分數, combos, 盾牌狀態清單)。pos 是手上珠子目前的位置。"""
         g = self.goals
         groups = find_groups(masks)
         combos = len(groups)
@@ -255,6 +299,16 @@ class Evaluator:
             partial = 0.0 if ok else (0.6 * popcount(em & cleared) / popcount(em)
                                       + 0.4 * alignment(masks, em))
             check(f"電擊珠全消({popcount(em)} 顆)", ok, partial)
+        if g.role_col >= 0 and g.role_clear and pos >= 0:
+            end = g.end_cell
+            if end < 0:
+                ok = cleared >> pos & 1
+                check("角色珠首消", ok, 0.0 if ok else alignment(masks, 1 << pos) * 0.8)
+            else:  # 角色珠最後停在終點:先把終點旁的同色珠排好,再走過去
+                ok = pos == end and cleared >> end & 1
+                others = ~(1 << end) & masks[g.role_element]
+                ready = max(popcount(line & others) for line in LINES[end]) / 2
+                check("角色珠首消", ok, ready * 0.9)
         if g.count_op:
             total, n = popcount(cleared), g.count_n
             ok = {">=": total >= n, "==": total == n, "<=": total <= n}[g.count_op]
@@ -274,26 +328,16 @@ class Evaluator:
         if g.enhanced_five:
             got = sum(1 for e in range(5) if by_elem[e] & masks[ENH])
             check("五色強化", got == 5, got / 5)
-        if g.shape:
-            elems = range(6) if g.shape_element < 0 else [g.shape_element]
-            patterns = SHAPES[g.shape]
-            ok = any(p & grp == p for el, grp in groups if el in elems for p in patterns)
+        if g.shapes:
+            found = match_shapes(groups, g.shapes, g.shape_exact)
             partial = 0.0
-            if not ok:
-                size = popcount(patterns[0])
-                partial = max(popcount(p & masks[e]) for e in elems for p in patterns) / size
-            label = "任意" if g.shape_element < 0 else ELEMENT_NAMES[g.shape_element]
-            check(f"{label}{SHAPE_NAMES[g.shape]}", ok, partial)
-        if g.crosses:
-            found = match_crosses(groups, g.crosses, g.cross_exact)
-            partial = 0.0
-            if len(found) < len(g.crosses):
-                partial = 0.6 * cross_progress(masks, g.crosses) + 0.3 * len(found) / len(g.crosses)
-            # 每個十字各佔一個條件,完成一個就有明顯加分
-            for slot, want in enumerate(g.crosses):
+            if len(found) < len(g.shapes):
+                partial = 0.6 * shape_progress(masks, g.shapes) + 0.3 * len(found) / len(g.shapes)
+            # 每個形狀各佔一個條件,完成一個就有明顯加分
+            for slot, (name, want) in enumerate(g.shapes):
                 label = "任意" if want < 0 else ELEMENT_NAMES[want]
-                number = f" {slot + 1}" if len(g.crosses) > 1 else ""
-                check(f"{label}十字{number}", slot in found, partial)
+                number = f" {slot + 1}" if len(g.shapes) > 1 else ""
+                check(f"{label}{SHAPE_NAMES[name]}{number}", slot in found, partial)
         if g.puzzle and self.puzzle_mask:
             pm = self.puzzle_mask
             size = popcount(pm)
@@ -347,12 +391,6 @@ def swap(masks, a, b):
     return tuple([m ^ pair if ((m >> a) ^ (m >> b)) & 1 else m for m in masks])
 
 
-def apply_path(cells, path):
-    """回傳沿路徑轉完後的盤面(新清單)。拼圖盾格是固定位置,不跟著珠子移動。"""
-    order = final_order(path, len(cells))
-    return [replace(cells[src], puzzle=cells[i].puzzle) for i, src in enumerate(order)]
-
-
 def final_order(path, size=CELLS):
     """order[位置] = 轉完後該位置的珠子原本在哪一格。"""
     order = list(range(size))
@@ -361,8 +399,17 @@ def final_order(path, size=CELLS):
     return order
 
 
-def _distance(masks, target):
-    """目標十字(位置遮罩, 屬性)清單還差多遠:每個缺格到最近可用同色珠的步距總和。"""
+def apply_path(cells, path, goals=None):
+    """回傳沿路徑轉完後的盤面(新清單)。拼圖盾格是固定位置,不跟著珠子移動。"""
+    start = list(cells)
+    if goals is not None and goals.role_col >= 0:
+        start[path[0]] = Cell(element=goals.role_element, confidence=1.0)
+    order = final_order(path, len(cells))
+    return [replace(start[src], puzzle=cells[i].puzzle) for i, src in enumerate(order)]
+
+
+def _distance(masks, target, blocked=0):
+    """目標圖形(位置遮罩, 屬性)清單還差多遠:每個缺格到最近可用同色珠的步距總和。"""
     used = 0
     for pattern, elem in target:
         used |= pattern & masks[elem]
@@ -372,7 +419,7 @@ def _distance(masks, target):
         while missing:
             front = missing & -missing
             missing ^= front
-            source = masks[elem] & ~used
+            source = masks[elem] & ~used & ~blocked
             if not source:
                 return 99
             dist = 0
@@ -385,31 +432,47 @@ def _distance(masks, target):
     return total
 
 
-def cross_targets(masks, wanted, blocked, limit):
-    """挑出最容易排出的幾組十字擺放位置。"""
-    def options(want):
-        for index, pattern in enumerate(CROSSES):
-            for elem in (range(6) if want < 0 else (want,)):
-                # 鎖定格本身顏色不對,就不可能排在這裡
-                if popcount(masks[elem]) >= 5 and not pattern & blocked & ~masks[elem]:
-                    yield index, pattern, elem
+def shape_targets(masks, wanted, blocked, limit):
+    """挑出最容易排出的幾組圖形擺放位置。"""
+    def options(name, want):
+        size = popcount(SHAPES[name][0])
+        found = [(_distance(masks, ((p, e),)), i, p, e)
+                 for i, p in enumerate(SHAPES[name])
+                 for e in (range(6) if want < 0 else (want,))
+                 # 鎖定格本身顏色不對,就不可能排在這裡
+                 if popcount(masks[e]) >= size and not p & blocked & ~masks[e]]
+        return sorted(found)[:40]
 
     if len(wanted) == 1:
-        targets = [((p, e),) for _, p, e in options(wanted[0])]
-    else:
-        allowed = {(a, b): touching for a, b, touching in CROSS_PAIRS}
-        targets, seen = [], set()
-        for i, p, e in options(wanted[0]):
-            for j, q, f in options(wanted[1]):
-                touching = allowed.get((i, j))
-                key = frozenset(((p, e), (q, f)))
-                if touching is None or (touching and e == f) or key in seen:
-                    continue
-                if e == f and popcount(masks[e]) < 10:
-                    continue
-                seen.add(key)
-                targets.append(((p, e), (q, f)))
-    return sorted(targets, key=lambda t: _distance(masks, t))[:limit]
+        return [((p, e),) for _, _, p, e in options(*wanted[0])][:limit]
+    pairs = shape_pairs(wanted[0][0], wanted[1][0])
+    targets = {}
+    for _, i, p, e in options(*wanted[0]):
+        for _, j, q, f in options(*wanted[1]):
+            touching = pairs.get((i, j))
+            if touching is None or (touching and e == f):
+                continue
+            key = frozenset(((p, e), (q, f)))
+            if key not in targets:
+                targets[key] = ((p, e), (q, f))
+    return sorted(targets.values(), key=lambda t: _distance(masks, t))[:limit]
+
+
+def electric_targets(masks, blocked, bases, limit):
+    """為每顆電擊珠挑一條 3 連線,組合成目標(可接在形狀盾目標後面)。"""
+    targets = list(bases) or [()]
+    for i in range(CELLS):
+        if not masks[ELEC] >> i & 1:
+            continue
+        elem = next((e for e in range(6) if masks[e] >> i & 1), None)
+        if elem is None or popcount(masks[elem]) < 3:
+            continue
+        lines = [line for line in LINES[i] if not line & blocked & ~masks[elem]]
+        if not lines:
+            continue
+        grown = [t + ((line, elem),) for t in targets for line in lines]
+        targets = sorted(grown, key=lambda t: _distance(masks, t, blocked))[:limit * 2]
+    return [t for t in targets if t][:limit]
 
 
 def _beam(ev, starts, adj, beam_width, max_steps, deadline, stop_event, target=None):
@@ -417,7 +480,8 @@ def _beam(ev, starts, adj, beam_width, max_steps, deadline, stop_event, target=N
     # 節點: (分數, masks, 目前位置, 前一位置, 路徑鏈結)
     beam = [(0, ev.start_masks, i, -1, (i, None)) for i in starts]
     end = ev.goals.end_cell
-    best = None
+    by_position = ev.goals.role_col >= 0 and ev.goals.role_clear
+    best, best_depth = None, 0
     cache = {}
 
     for depth in range(1, max_steps + 1):
@@ -435,12 +499,13 @@ def _beam(ev, starts, adj, beam_width, max_steps, deadline, stop_event, target=N
                 key = (new, nxt)
                 if key in candidates:
                     continue
-                score = cache.get(new)
+                cache_key = key if by_position else new
+                score = cache.get(cache_key)
                 if score is None:
-                    score = ev.evaluate(new)[0]
+                    score = ev.evaluate(new, pos=nxt)[0]
                     if target:
-                        score -= _distance(new, target) * 2000
-                    cache[new] = score
+                        score -= _distance(new, target, ev.blocked) * 2000
+                    cache[cache_key] = score
                 link = (nxt, chain)
                 rank = score
                 if end >= 0:  # 讓束內保留離終點近的節點
@@ -449,8 +514,10 @@ def _beam(ev, starts, adj, beam_width, max_steps, deadline, stop_event, target=N
                 value = score - depth * 3   # 路徑長度懲罰
                 # 有指定終點時,只有停在終點的路徑才算數
                 if (end < 0 or nxt == end) and (best is None or value > best[0]):
-                    best = (value, link, new)
+                    best, best_depth = (value, link, new), depth
         if not candidates or (best and time.perf_counter() > deadline):
+            break
+        if best and depth - best_depth > 40:  # 很久沒進步就不再加長
             break
         beam = sorted(candidates.values(), key=lambda s: s[0], reverse=True)[:beam_width]
         if len(cache) > 400000:
@@ -461,7 +528,7 @@ def _beam(ev, starts, adj, beam_width, max_steps, deadline, stop_event, target=N
 def solve(cells, goals: Goals, beam_width=1500, max_steps=50, time_limit=6.0, stop_event=None):
     """搜尋轉珠路徑。回傳 Solution;被中止或無路可走時回傳 None。
 
-    有十字盾時,先針對幾組最有希望的擺放位置逐一搜尋,最後再做一次一般搜尋。
+    有形狀盾或電擊珠時,先針對幾組最有希望的擺放位置逐一搜尋,最後再做一次一般搜尋。
     """
     t0 = time.perf_counter()
     deadline = t0 + time_limit
@@ -470,31 +537,38 @@ def solve(cells, goals: Goals, beam_width=1500, max_steps=50, time_limit=6.0, st
     adj = {i: [j for j in neighbors(i) if not ev.blocked >> j & 1] for i in free}
 
     starts = free
-    if goals.start_cell >= 0:
-        starts = [goals.start_cell] if goals.start_cell in adj else []
+    entry = goals.role_col if goals.role_col >= 0 else goals.start_cell
+    if entry >= 0:
+        starts = [entry] if entry in adj else []
     if not starts or (goals.end_cell >= 0 and goals.end_cell not in adj):
         return None
 
     targets = []
-    if goals.crosses:
-        targets = cross_targets(ev.start_masks, goals.crosses, ev.blocked, 12)
+    if goals.shapes:
+        targets = shape_targets(ev.start_masks, goals.shapes, ev.blocked, 12)
+    if ev.start_masks[ELEC]:
+        targets = electric_targets(ev.start_masks, ev.blocked, targets, 12)
 
     best, best_rank = None, None
     for target in targets + [None]:
         now = time.perf_counter()
         if best and now > deadline:
             break
-        width = beam_width if target is None else max(100, beam_width // 4)
-        found = _beam(ev, starts, adj, width, max_steps, deadline, stop_event, target)
+        if target is None:
+            width, limit = beam_width, deadline
+        else:
+            width = max(100, beam_width // 4)
+            limit = min(deadline, now + max(1.0, time_limit / 5))
+        found = _beam(ev, starts, adj, width, max_steps, limit, stop_event, target)
         if stop_event is not None and stop_event.is_set():
             return None
         if found is None:
             continue
         # 比較不同輪次的結果時,不含目標距離扣分
-        score, combos, status = ev.evaluate(found[2], detail=True)
         steps, link = 0, found[1]
         while link[1]:
             steps, link = steps + 1, link[1]
+        score, _, status = ev.evaluate(found[2], detail=True, pos=found[1][0])
         rank = (sum(ok for _, ok in status), score - steps * 3)
         if best_rank is None or rank > best_rank:
             best, best_rank = found, rank
@@ -509,9 +583,11 @@ def solve(cells, goals: Goals, beam_width=1500, max_steps=50, time_limit=6.0, st
         path.append(link[0])
         link = link[1]
     path.reverse()
-    _, combos, status = ev.evaluate(best[2], detail=True)
+    _, combos, status = ev.evaluate(best[2], detail=True, pos=path[-1])
     # 起終點是硬性條件,能回傳路徑就代表已符合
-    if goals.start_cell >= 0:
+    if goals.role_col >= 0:
+        status.append((f"第 {goals.role_col + 1} 位角色起手", path[0] == goals.role_col))
+    elif goals.start_cell >= 0:
         status.append((f"起點 {cell_name(goals.start_cell)}", path[0] == goals.start_cell))
     if goals.end_cell >= 0:
         status.append((f"終點 {cell_name(goals.end_cell)}", path[-1] == goals.end_cell))

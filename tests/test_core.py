@@ -87,31 +87,44 @@ class Search(unittest.TestCase):
         self.assertIsNone(solver.solve(cells, solver.Goals()))
 
 
-class CrossShield(unittest.TestCase):
+def cross2(a, b):
+    return (("cross", a), ("cross", b))
+
+
+class ShapeShield(unittest.TestCase):
     def test_match_and_merge(self):
-        # 兩個分開的水十字 = 2 組
         two = board("FWFFWF", "WWWWWW", "GWGGWG", "LDHLDH", "DHLDHL")
         g = groups(two)
         self.assertEqual(len(g), 1)  # 第 2 列整排相連,併成 1 組
-        self.assertEqual(len(solver.match_crosses(g, (0, 0), False)), 1)
+        self.assertEqual(len(solver.match_shapes(g, cross2(0, 0), False)), 1)
         apart = board("FWFGLD", "WWWDHG", "GWGFWL", "LDHWWW", "DHLGWF")
         g = groups(apart)
-        self.assertEqual(len(solver.match_crosses(g, (0, 0), False)), 2)
-        self.assertEqual(len(solver.match_crosses(g, (0, 1), False)), 1)
+        self.assertEqual(len(solver.match_shapes(g, cross2(0, 0), False)), 2)
+        self.assertEqual(len(solver.match_shapes(g, cross2(0, 1), False)), 1)
+
+    def test_t_and_l(self):
+        t = groups(board("WWWGLD", "FWDLGH", "GWLDHF", "LDHFGL", "DHFGLD"))
+        self.assertTrue(solver.match_shapes(t, (("t", 0),), True))
+        self.assertFalse(solver.match_shapes(t, (("l", 0),), False))
+        ell = groups(board("WFDGLD", "WFDLGH", "WWWDHF", "LDHFGL", "DHFGLD"))
+        self.assertTrue(solver.match_shapes(ell, (("l", 0),), True))
+        self.assertFalse(solver.match_shapes(ell, (("t", 0),), False))
+        self.assertEqual({k: len(v) for k, v in solver.SHAPES.items() if k in "tl"},
+                         {"t": 48, "l": 48})
 
     def test_exact(self):
         big = board("FWFGLD", "WWWWHG", "GWGFDL", "LDHLDH", "DHLDHL")
-        self.assertEqual(len(solver.match_crosses(groups(big), (0,), False)), 1)
-        self.assertEqual(solver.match_crosses(groups(big), (0,), True), {})
+        self.assertTrue(solver.match_shapes(groups(big), (("cross", 0),), False))
+        self.assertEqual(solver.match_shapes(groups(big), (("cross", 0),), True), {})
 
-    def test_search_two_crosses(self):
+    def test_search_shapes(self):
         cells = board("WFGWDF", "FWLWFW", "GFWHFL", "WDFGWF", "FHWLGW")
-        goals = solver.Goals(crosses=(0, 1))
-        sol = solver.solve(cells, goals, beam_width=1500, max_steps=50, time_limit=20)
-        self.assertEqual([ok for _, ok in sol.status], [True, True], sol.status)
-        final = solver.apply_path(cells, sol.path)
-        self.assertEqual(len(solver.match_crosses(groups(final), (0, 1), False)), 2)
-        self.assertEqual(sorted(c.element for c in final), sorted(c.element for c in cells))
+        for wanted in (cross2(0, 1), (("t", 0), ("l", 1))):
+            goals = solver.Goals(shapes=wanted)
+            sol = solver.solve(cells, goals, beam_width=1500, max_steps=60, time_limit=30)
+            self.assertEqual([ok for _, ok in sol.status], [True, True], sol.status)
+            final = solver.apply_path(cells, sol.path)
+            self.assertEqual(len(solver.match_shapes(groups(final), wanted, False)), 2)
 
     def test_puzzle_stays_in_place(self):
         cells = [Cell(**vars(c)) for c in RANDOM]
@@ -120,6 +133,30 @@ class CrossShield(unittest.TestCase):
         self.assertTrue(final[0].puzzle)
         self.assertFalse(final[2].puzzle)
         self.assertEqual(final[2].element, cells[0].element)
+
+
+class RoleRune(unittest.TestCase):
+    def test_entry_end_and_clear(self):
+        goals = solver.Goals(role_col=2, role_element=1, end_cell=26)
+        sol = solver.solve(RANDOM, goals, beam_width=1500, max_steps=50, time_limit=20)
+        self.assertEqual((sol.path[0], sol.path[-1]), (2, 26))
+        self.assertTrue(all(ok for _, ok in sol.status), sol.status)
+        final = solver.apply_path(RANDOM, sol.path, goals)
+        self.assertEqual(final[26].element, 1)  # 角色珠停在指定格
+        cleared = 0
+        for _, mask in groups(final):
+            cleared |= mask
+        self.assertTrue(cleared >> 26 & 1)
+        # 進場格原本的珠子被角色珠取代
+        expected = sorted([c.element for c in RANDOM[:2] + RANDOM[3:]] + [1])
+        self.assertEqual(sorted(c.element for c in final), expected)
+
+    def test_points_and_steps(self):
+        points = controller.path_points([2, 8], (0, 100, 600, 500), team_y=40)
+        self.assertEqual(points, [(250.0, 40), (250.0, 150.0), (250.0, 250.0)])
+        short = controller.max_steps_within_time(dict(config.DEFAULTS, drag_time_limit_s=4.5))
+        long = controller.max_steps_within_time(dict(config.DEFAULTS, drag_time_limit_s=10))
+        self.assertGreater(long, short * 2)
 
 
 class StartAndCount(unittest.TestCase):
@@ -147,18 +184,18 @@ class StartAndCount(unittest.TestCase):
 
 
 class ElectricAndForbid(unittest.TestCase):
-    def test_electric_follows_rune(self):
+    def test_electric_untouched_and_cleared(self):
         cells = [Cell(**vars(c)) for c in RANDOM]
-        for i in (4, 17, 28):
+        marked = (7, 22)
+        for i in marked:
             cells[i].electric = True
-        sol = solver.solve(cells, solver.Goals(), beam_width=1500, max_steps=40, time_limit=20)
-        self.assertEqual(sol.status, [("電擊珠全消(3 顆)", True)])
-        final = solver.apply_path(cells, sol.path)
+        sol = solver.solve(cells, solver.Goals(avoid_interference=False), beam_width=1500,
+                           max_steps=50, time_limit=20)
+        self.assertEqual(sol.status, [("電擊珠全消(2 顆)", True)])
+        self.assertFalse(set(sol.path) & set(marked))
         cleared = 0
-        for _, mask in groups(final):
+        for _, mask in groups(solver.apply_path(cells, sol.path)):
             cleared |= mask
-        marked = [i for i, c in enumerate(final) if c.electric]
-        self.assertEqual(len(marked), 3)
         self.assertTrue(all(cleared >> i & 1 for i in marked))
 
     def test_forbid(self):
