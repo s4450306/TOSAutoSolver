@@ -112,6 +112,14 @@ class App:
         self.strict_box = ttk.Checkbutton(row, text="盾牌必達")
         self.strict_box.pack(side="left")
         row = ttk.Frame(btns)
+        row.pack(fill="x")
+        self.diag_box = ttk.Checkbutton(row, text="允許斜轉")
+        self.diag_box.pack(side="left")
+        ttk.Label(row, text=" 斜步").pack(side="left")
+        self.diag_ms_box = ttk.Spinbox(row, from_=40, to=200, increment=5, width=4)
+        self.diag_ms_box.pack(side="left", padx=2)
+        ttk.Label(row, text="毫秒").pack(side="left")
+        row = ttk.Frame(btns)
         row.pack(fill="x", pady=2)
         self.slot_box = ttk.Combobox(row, state="readonly", width=14)
         self.slot_box.pack(side="left")
@@ -138,6 +146,8 @@ class App:
         self._build_shields(right)
         self.seconds_box.config(textvariable=self.vars["seconds"])
         self.strict_box.config(variable=self.vars["strict"])
+        self.diag_box.config(variable=self.vars["diagonal"])
+        self.diag_ms_box.config(textvariable=self.vars["diag_ms"])
         self.refresh_slots(0)
 
         self.status = tk.StringVar()
@@ -156,6 +166,7 @@ class App:
             "role": tk.StringVar(value="無"), "role_elem": tk.StringVar(value="水"),
             "role_clear": tk.BooleanVar(value=True), "avoid": tk.BooleanVar(value=True),
             "strict": tk.BooleanVar(),
+            "diagonal": tk.BooleanVar(), "diag_ms": tk.StringVar(value="75"),
             "seconds": tk.StringVar(value="4.5"),
         }
         book = ttk.Notebook(parent)
@@ -241,6 +252,7 @@ class App:
         for var in list(v.values()) + self.flag_vars:
             var.trace_add("write", lambda *_: self.invalidate())
         self.vars["seconds"].set(f'{self.cfg["drag_time_limit_s"]:g}')
+        self.vars["diag_ms"].set(f'{self.cfg["diagonal_move_ms"]:g}')
 
     def read_goals(self):
         v = self.vars
@@ -269,6 +281,11 @@ class App:
              ELEMENT_NAMES.index(v[f"elem{n}"].get()) if v[f"elem{n}"].get() in ELEMENT_NAMES else -1)
             for n in (1, 2) if v[f"shape{n}"].get() in SHAPE_KEYS)
         role = v["role"].get()
+        diagonal = v["diagonal"].get()
+        cost = 1.0
+        if diagonal:
+            pause = self.cfg["cell_pause_ms"]
+            cost = (self.read_diag_ms() + pause) / (self.cfg["cell_move_ms"] + pause)
         return solver.Goals(
             combo_mode=v["combo_mode"].get(), combo_exact=exact,
             require_elements=picked(self.require_vars), clear_elements=picked(self.clear_vars),
@@ -280,7 +297,17 @@ class App:
             role_element=ELEMENT_NAMES.index(v["role_elem"].get()),
             role_clear=v["role_clear"].get(),
             puzzle=v["puzzle"].get(), puzzle_same_element=v["puzzle_same"].get(),
-            puzzle_single_group=v["puzzle_group"].get(), avoid_interference=v["avoid"].get())
+            puzzle_single_group=v["puzzle_group"].get(), avoid_interference=v["avoid"].get(),
+            diagonal=diagonal, diag_cost=cost)
+
+    def read_diag_ms(self):
+        try:
+            value = float(self.vars["diag_ms"].get())
+        except ValueError:
+            value = 0
+        if not 40 <= value <= 200:
+            raise ValueError("斜步時間請輸入 40~200 毫秒。")
+        return value
 
     def read_seconds(self):
         try:
@@ -295,6 +322,8 @@ class App:
         """列出已啟用的條件,避免在另一個分頁的設定被忘記。"""
         v = self.vars
         on = ["必達"] if v["strict"].get() else []
+        if v["diagonal"].get():
+            on.append("斜轉")
         if v["combo_mode"].get() == "exact":
             on.append("剛好C")
         if v["count_op"].get() != "不限":
@@ -716,15 +745,17 @@ class App:
             return
         cfg = self.cfg
         cells = self.cells
-        if seconds != cfg["drag_time_limit_s"]:
-            cfg["drag_time_limit_s"] = seconds
+        diag_ms = self.read_diag_ms() if goals.diagonal else cfg["diagonal_move_ms"]
+        if (seconds, diag_ms) != (cfg["drag_time_limit_s"], cfg["diagonal_move_ms"]):
+            cfg["drag_time_limit_s"], cfg["diagonal_move_ms"] = seconds, diag_ms
             try:
                 config.save_config(cfg)
             except OSError:
-                logging.exception("轉珠秒數儲存失敗")
+                logging.exception("轉珠設定儲存失敗")
         steps = controller.max_steps_within_time(cfg, goals.role_col >= 0)
         # 路徑越長,給搜尋越多時間
-        budget = max(cfg["search_time_limit"], min(45.0, steps * 0.2))
+        budget = max(cfg["search_time_limit"],
+                     min(45.0, steps * (0.3 if goals.diagonal else 0.2)))
         self.stop_event.clear()
         self.solution = None
         self.redraw()
@@ -748,6 +779,9 @@ class App:
         self.refresh_buttons()
         lines = [f"預估步數:{sol.steps}    首消 Combo:{sol.combos}    搜尋耗時:{sol.elapsed:.1f} 秒"]
         lines.append("盾牌:" + ("  ".join(f"{'✓' if ok else '✗'} {n}" for n, ok in sol.status) or "未勾選"))
+        slants = sum(solver.is_diagonal(a, b) for a, b in zip(sol.path, sol.path[1:]))
+        drag = controller.drag_seconds(sol.path, self.cfg, goals.role_col >= 0)
+        lines[0] += f"    預估拖曳:{drag:.1f} 秒" + (f"    斜步:{slants}" if slants else "")
         if goals.role_col >= 0:
             lines.append(f"起手:把第 {goals.role_col + 1} 位角色往下拉進盤面(S 點)")
         self.result_label.config(text="\n".join(lines))

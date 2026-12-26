@@ -225,6 +225,28 @@ class Strict(unittest.TestCase):
         self.assertFalse(solver.all_passed(None))
 
 
+class Diagonal(unittest.TestCase):
+    def test_moves_and_corners(self):
+        self.assertEqual(sorted(solver.moves(7, 0, False)), [1, 6, 8, 13])
+        self.assertEqual(sorted(solver.moves(7, 0, True)), [0, 1, 2, 6, 8, 12, 13, 14])
+        # 第 1 格鎖定:不能走上去,也不能斜穿它的轉角到 0 或 2
+        self.assertEqual(sorted(solver.moves(7, 1 << 1, True)), [6, 8, 12, 13, 14])
+
+    def test_off_by_default_and_time_budget(self):
+        sol = solver.solve(RANDOM, solver.Goals(), beam_width=200, max_steps=20, time_limit=10)
+        self.assertFalse(any(solver.is_diagonal(a, b) for a, b in zip(sol.path, sol.path[1:])))
+        goals = solver.Goals(diagonal=True, diag_cost=1.32)
+        sol = solver.solve(RANDOM, goals, beam_width=600, max_steps=20, time_limit=20)
+        pairs = list(zip(sol.path, sol.path[1:]))
+        self.assertTrue(any(solver.is_diagonal(a, b) for a, b in pairs))
+        self.assertLessEqual(sum(1.32 if solver.is_diagonal(a, b) else 1 for a, b in pairs), 20)
+
+    def test_drag_time(self):
+        cfg = config.DEFAULTS
+        self.assertAlmostEqual(controller.drag_seconds([0, 1], cfg), 0.243)
+        self.assertAlmostEqual(controller.drag_seconds([0, 7], cfg), 0.263)
+
+
 class Vision(unittest.TestCase):
     def synthetic(self):
         hues = [105, 3, 60, 25, 140, 165]

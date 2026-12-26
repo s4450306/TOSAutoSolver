@@ -181,6 +181,8 @@ class Goals:
     role_col: int = -1          # 角色珠:第幾位角色(0~5 = 盤面欄),-1 = 不使用
     role_element: int = 0
     role_clear: bool = True     # 角色珠必須首消
+    diagonal: bool = False      # 允許斜轉
+    diag_cost: float = 1.0      # 一個斜步耗時相當於幾個直步
 
 
 COUNT_LABELS = {">=": "至少", "==": "剛好", "<=": "至多"}
@@ -377,12 +379,34 @@ class Solution:
         return len(self.path) - 1
 
 
-def neighbors(i):
+_STRAIGHT = ((-1, 0), (1, 0), (0, -1), (0, 1))
+_DIAGONAL = ((-1, -1), (-1, 1), (1, -1), (1, 1))
+
+
+def is_diagonal(a, b):
+    return a // COLS != b // COLS and a % COLS != b % COLS
+
+
+def neighbors(i, diagonal=False):
     r, c = divmod(i, COLS)
-    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+    for dr, dc in _STRAIGHT + _DIAGONAL if diagonal else _STRAIGHT:
         nr, nc = r + dr, c + dc
         if 0 <= nr < ROWS and 0 <= nc < COLS:
             yield nr * COLS + nc
+
+
+def moves(i, blocked, diagonal):
+    """從 i 可走到的格子。斜步會擦過兩個轉角格,轉角是鎖定/電擊珠時不走。"""
+    found = []
+    for j in neighbors(i, diagonal):
+        if blocked >> j & 1:
+            continue
+        if is_diagonal(i, j):
+            corners = (i // COLS * COLS + j % COLS, j // COLS * COLS + i % COLS)
+            if any(blocked >> k & 1 for k in corners):
+                continue
+        found.append(j)
+    return found
 
 
 def swap(masks, a, b):
@@ -477,8 +501,9 @@ def electric_targets(masks, blocked, bases, limit):
 
 def _beam(ev, starts, adj, beam_width, max_steps, deadline, stop_event, target=None):
     """單次 Beam Search,回傳 (含步數懲罰的分數, 路徑鏈結, masks) 或 None。"""
-    # 節點: (分數, masks, 目前位置, 前一位置, 路徑鏈結)
-    beam = [(0, ev.start_masks, i, -1, (i, None)) for i in starts]
+    # 節點: (分數, masks, 目前位置, 前一位置, 路徑鏈結, 已耗時)
+    beam = [(0, ev.start_masks, i, -1, (i, None), 0.0) for i in starts]
+    goals = ev.goals
     end = ev.goals.end_cell
     by_position = ev.goals.role_col >= 0 and ev.goals.role_clear
     best, best_depth = None, 0
@@ -486,7 +511,7 @@ def _beam(ev, starts, adj, beam_width, max_steps, deadline, stop_event, target=N
 
     for depth in range(1, max_steps + 1):
         candidates = {}
-        for n, (_, masks, pos, prev, chain) in enumerate(beam):
+        for n, (_, masks, pos, prev, chain, used) in enumerate(beam):
             if n % 32 == 0:
                 if stop_event is not None and stop_event.is_set():
                     return None
@@ -495,9 +520,12 @@ def _beam(ev, starts, adj, beam_width, max_steps, deadline, stop_event, target=N
             for nxt in adj[pos]:
                 if nxt == prev:      # 不走回頭路
                     continue
+                cost = used + (goals.diag_cost if goals.diagonal and is_diagonal(pos, nxt) else 1.0)
+                if cost > max_steps + 1e-9:
+                    continue
                 new = swap(masks, pos, nxt)
                 key = (new, nxt)
-                if key in candidates:
+                if key in candidates and candidates[key][5] <= cost:
                     continue
                 cache_key = key if by_position else new
                 score = cache.get(cache_key)
@@ -509,9 +537,10 @@ def _beam(ev, starts, adj, beam_width, max_steps, deadline, stop_event, target=N
                 link = (nxt, chain)
                 rank = score
                 if end >= 0:  # 讓束內保留離終點近的節點
-                    rank -= (abs(nxt // COLS - end // COLS) + abs(nxt % COLS - end % COLS)) * 60
-                candidates[key] = (rank, new, nxt, pos, link)
-                value = score - depth * 3   # 路徑長度懲罰
+                    dr, dc = abs(nxt // COLS - end // COLS), abs(nxt % COLS - end % COLS)
+                    rank -= (max(dr, dc) if goals.diagonal else dr + dc) * 60
+                candidates[key] = (rank, new, nxt, pos, link, cost)
+                value = score - cost * 3    # 路徑耗時懲罰
                 # 有指定終點時,只有停在終點的路徑才算數
                 if (end < 0 or nxt == end) and (best is None or value > best[0]):
                     best, best_depth = (value, link, new), depth
@@ -564,7 +593,7 @@ def _search(cells, goals, beam_width, max_steps, time_limit, stop_event):
     deadline = t0 + time_limit
     ev = Evaluator(cells, goals)
     free = [i for i in range(CELLS) if not ev.blocked >> i & 1]
-    adj = {i: [j for j in neighbors(i) if not ev.blocked >> j & 1] for i in free}
+    adj = {i: moves(i, ev.blocked, goals.diagonal) for i in free}
 
     starts = free
     entry = goals.role_col if goals.role_col >= 0 else goals.start_cell
@@ -597,7 +626,8 @@ def _search(cells, goals, beam_width, max_steps, time_limit, stop_event):
         # 比較不同輪次的結果時,不含目標距離扣分
         steps, link = 0, found[1]
         while link[1]:
-            steps, link = steps + 1, link[1]
+            slant = goals.diagonal and is_diagonal(link[0], link[1][0])
+            steps, link = steps + (goals.diag_cost if slant else 1), link[1]
         score, _, status = ev.evaluate(found[2], detail=True, pos=found[1][0])
         rank = (sum(ok for _, ok in status), score - steps * 3)
         if best_rank is None or rank > best_rank:

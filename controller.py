@@ -75,7 +75,6 @@ class SafeDragger:
         """沿著 points(螢幕座標)拖曳。完成回傳 True,被急停回傳 False。"""
         wait = self.stop_event.wait
         substeps = max(1, int(cfg["move_substeps"]))
-        step_s = cfg["cell_move_ms"] / 1000 / substeps
         winmm = ctypes.windll.winmm if IS_WINDOWS else None
         if winmm:
             winmm.timeBeginPeriod(1)  # 提高計時精度
@@ -90,6 +89,9 @@ class SafeDragger:
             deadline = time.perf_counter() + cfg["drag_time_limit_s"]
             due = time.perf_counter()  # 依固定時刻表移動,避免誤差累積
             for (x0, y0), (x1, y1) in zip(points, points[1:]):
+                slant = abs(x1 - x0) > 1 and abs(y1 - y0) > 1
+                move_ms = cfg["diagonal_move_ms"] if slant else cfg["cell_move_ms"]
+                step_s = move_ms / 1000 / substeps
                 for i in range(1, substeps + 1):
                     if self.stop_event.is_set():
                         return False
@@ -148,3 +150,14 @@ def max_steps_within_time(cfg, role=False):
     holding = (cfg["hold_before_ms"] + cfg["hold_after_ms"]) / 1000
     steps = int((cfg["drag_time_limit_s"] * 0.9 - holding) / max(per_step, 0.001))
     return max(1, min(int(cfg["step_cap"]), steps - bool(role)))
+
+
+def drag_seconds(path, cfg, role=False):
+    """依路徑推算實際拖曳秒數。"""
+    total = cfg["hold_before_ms"] + cfg["hold_after_ms"]
+    for a, b in zip(path, path[1:]):
+        slant = a // COLS != b // COLS and a % COLS != b % COLS
+        total += (cfg["diagonal_move_ms"] if slant else cfg["cell_move_ms"]) + cfg["cell_pause_ms"]
+    if role:  # 從角色欄拉進盤面的那一步
+        total += cfg["cell_move_ms"] + cfg["cell_pause_ms"]
+    return total / 1000

@@ -43,6 +43,7 @@ DEFAULTS = {
     "search_time_limit": 6.0,
     # --- 滑動控制 ---
     "cell_move_ms": 55,         # 移動一格所需時間
+    "diagonal_move_ms": 75,     # 斜轉一格所需時間(介面可調;距離約為直步 1.4 倍)
     "cell_pause_ms": 8,         # 每格中心停留時間
     "move_substeps": 6,         # 每格插值點數
     "hold_before_ms": 120,      # 按下後停頓(確保遊戲抓起珠子)
