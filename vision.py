@@ -61,7 +61,7 @@ def similarity(a, b):
 
 
 class TemplateStore:
-    """學習樣本。檔名格式:屬性_旗標_時間.png(旗標 e/q/f/w,n 表示無)。"""
+    """學習樣本。檔名格式:屬性_旗標_時間.png(旗標 e/q/f/w/z,n 表示無)。"""
 
     def __init__(self, folder):
         self.folder = folder
@@ -88,7 +88,8 @@ class TemplateStore:
     def add(self, img, cell: Cell):
         os.makedirs(self.folder, exist_ok=True)
         flags = "".join(k for k, on in (("e", cell.enhanced), ("q", cell.question),
-                                        ("f", cell.frozen), ("w", cell.weathered)) if on) or "n"
+                                        ("f", cell.frozen), ("w", cell.weathered),
+                                        ("z", cell.electric)) if on) or "n"
         # 移除幾乎相同的舊樣本,避免互相矛盾
         for item in list(self.items):
             if similarity(img, item[1]) > 0.985:
@@ -107,12 +108,13 @@ class TemplateStore:
                 continue
             self.add(img, cell)
             cell.edited = False
-            if not (cell.enhanced or cell.question or cell.frozen or cell.weathered):
+            if not (cell.enhanced or cell.question or cell.frozen or cell.weathered
+                    or cell.electric):
                 continue
             for other_img, other in zip(images, cells):
                 if (other.element == cell.element and not other.needs_fix(threshold)
                         and not (other.enhanced or other.question or other.frozen
-                                 or other.weathered)):
+                                 or other.weathered or other.electric)):
                     self.add(other_img, other)
                     break
 
@@ -150,7 +152,8 @@ def recognize(board_img, cfg, store: TemplateStore):
                 conf = 0.3  # 特殊狀態不夠像 → 要求確認
             cells.append(Cell(element=elem, confidence=float(conf),
                               enhanced="e" in flags, question="q" in flags,
-                              frozen="f" in flags, weathered="w" in flags))
+                              frozen="f" in flags, weathered="w" in flags,
+                              electric="z" in flags))
         else:
             elem, conf = classify_by_hue(img, cfg["hue_ranges"])
             cells.append(Cell(element=elem, confidence=conf))

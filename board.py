@@ -16,6 +16,7 @@ class Cell:
     question: bool = False   # 問號珠
     frozen: bool = False     # 冰凍珠:不可交換
     weathered: bool = False  # 風化珠:路徑不可經過
+    electric: bool = False   # 電擊珠:必須首消(狀態跟著珠子移動)
     puzzle: bool = False     # 拼圖盾格(盤面固定位置)
     confidence: float = 0.0
     confirmed: bool = False  # 使用者已手動確認

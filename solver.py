@@ -13,7 +13,7 @@ _COL0 = sum(1 << (r * COLS) for r in range(ROWS))
 _NOT_FIRST = FULL & ~_COL0
 _NOT_LAST = FULL & ~(_COL0 << (COLS - 1))
 _H_START = sum(1 << (r * COLS + c) for r in range(ROWS) for c in range(COLS - 2))
-ENH = 7  # masks[0..5]=六屬性, masks[6]=未知, masks[7]=強化
+ENH, ELEC = 7, 8  # masks[0..5]=六屬性, [6]=未知, [7]=強化, [8]=電擊
 
 
 def bit(r, c):
@@ -148,6 +148,7 @@ class Goals:
     puzzle_same_element: bool = False
     puzzle_single_group: bool = False
     avoid_interference: bool = True
+    forbid_elements: set = field(default_factory=set)    # 不可首消的屬性
     start_cell: int = -1        # 起始盾:指定起點格,-1 = 不限
     end_cell: int = -1          # 起始盾:指定終點(放手)格,-1 = 不限
     count_op: str = ""          # 首消粒數盾:"", ">=", "==", "<="
@@ -164,11 +165,13 @@ def cell_name(i):
 class Evaluator:
     def __init__(self, cells, goals: Goals):
         self.goals = goals
-        masks = [0] * 8
+        masks = [0] * 9
         for i, c in enumerate(cells):
             masks[c.element] |= 1 << i
             if c.enhanced:
                 masks[ENH] |= 1 << i
+            if c.electric:
+                masks[ELEC] |= 1 << i
         self.start_masks = tuple(masks)
         self.puzzle_mask = sum(1 << i for i, c in enumerate(cells) if c.puzzle)
         self.blocked = 0
@@ -178,6 +181,19 @@ class Evaluator:
     def warnings(self):
         """找出「理論上不可能達成」的條件,事先提醒。"""
         g, m, out = self.goals, self.start_masks, []
+        wanted = g.require_elements | g.clear_elements | g.enhanced_elements
+        wanted |= set(range(5)) if g.enhanced_five else set()
+        wanted |= {e for e in g.crosses if e >= 0}
+        if g.shape and g.shape_element >= 0:
+            wanted.add(g.shape_element)
+        wanted |= {e for e in range(6) if m[ELEC] & m[e]}
+        for e in sorted(wanted & g.forbid_elements):
+            out.append(f"{ELEMENT_NAMES[e]}珠設為禁消,但其他條件(或電擊珠)需要消除它")
+        if m[ELEC] & m[6]:
+            out.append("有電擊珠屬性未知,無法消除")
+        for e in range(6):
+            if m[ELEC] & m[e] and popcount(m[e]) < 3:
+                out.append(f"電擊{ELEMENT_NAMES[e]}珠無法消除({ELEMENT_NAMES[e]}珠不足 3 顆)")
         if g.count_op in (">=", "=="):
             usable = sum(popcount(m[e]) for e in range(6) if popcount(m[e]) >= 3)
             if g.count_n > usable:
@@ -230,6 +246,15 @@ class Evaluator:
             if detail:
                 status.append((name, bool(ok)))
 
+        for e in sorted(g.forbid_elements):
+            n = popcount(by_elem[e])
+            check(f"不消{ELEMENT_NAMES[e]}", n == 0, max(0.0, 1 - n / 10))
+        if masks[ELEC]:
+            em = masks[ELEC]
+            ok = em & cleared == em
+            partial = 0.0 if ok else (0.6 * popcount(em & cleared) / popcount(em)
+                                      + 0.4 * alignment(masks, em))
+            check(f"電擊珠全消({popcount(em)} 顆)", ok, partial)
         if g.count_op:
             total, n = popcount(cleared), g.count_n
             ok = {">=": total >= n, "==": total == n, "<=": total <= n}[g.count_op]

@@ -19,7 +19,7 @@ from board import CELLS, COLS, ELEMENT_NAMES, ROWS, Cell
 ELEMENT_COLORS = ["#1e88e5", "#e53935", "#43a047", "#f9a825", "#8e24aa", "#ec407a", "#757575"]
 NAMES = ELEMENT_NAMES + ["?"]
 MODES = [("修正屬性", "element"), ("標記拼圖格", "puzzle"), ("問號珠", "question"),
-         ("冰凍珠", "frozen"), ("風化珠", "weathered"), ("強化珠", "enhanced"),
+         ("冰凍珠", "frozen"), ("風化珠", "weathered"), ("強化珠", "enhanced"), ("電擊珠", "electric"),
          ("起點", "start"), ("終點", "end")]
 
 
@@ -64,8 +64,9 @@ class App:
         self.mode = tk.StringVar(value="element")
         bar = ttk.Frame(left)
         bar.pack(anchor="w")
-        for text, value in MODES:
-            ttk.Radiobutton(bar, text=text, value=value, variable=self.mode).pack(side="left", padx=1)
+        for n, (text, value) in enumerate(MODES):
+            ttk.Radiobutton(bar, text=text, value=value, variable=self.mode).grid(
+                row=n // 5, column=n % 5, sticky="w", padx=3)
         brush_bar = ttk.Frame(left)
         brush_bar.pack(anchor="w", pady=4)
         ttk.Label(brush_bar, text="修正屬性用:").pack(side="left")
@@ -102,6 +103,8 @@ class App:
         self.btn_run = ttk.Button(btns, text="3. 開始自動轉珠", command=self.start_drag)
         for b in (self.btn_calib, self.btn_capture, self.btn_solve, self.btn_run):
             b.pack(fill="x", pady=1)
+        self.btn_reset = ttk.Button(btns, text="回復預設值", command=self.reset_defaults)
+        self.btn_reset.pack(fill="x", pady=1)
         extra = ttk.Frame(btns)
         extra.pack(fill="x")
         ttk.Button(extra, text="清除拼圖格", command=self.clear_puzzle).pack(side="left", expand=True, fill="x")
@@ -140,18 +143,25 @@ class App:
         ttk.Spinbox(combo_row, from_=0, to=10, width=4, textvariable=v["combo_exact"]).pack(side="left")
         ttk.Label(combo_row, text="C").pack(side="left")
 
-        def element_row(title):
-            frame = ttk.LabelFrame(parent, text=title, padding=3)
-            frame.pack(fill="x")
-            flags = [tk.BooleanVar() for _ in ELEMENT_NAMES]
-            for name, var in zip(ELEMENT_NAMES, flags):
-                ttk.Checkbutton(frame, text=name, variable=var).pack(side="left")
-            return frame, flags
+        # 屬性條件:欄=屬性,列=條件
+        grid = ttk.LabelFrame(parent, text="首消屬性條件", padding=3)
+        grid.pack(fill="x")
+        for col, name in enumerate(ELEMENT_NAMES, 1):
+            ttk.Label(grid, text=name).grid(row=0, column=col)
 
-        _, self.require_vars = element_row("首消兼消(需消到)")
-        _, self.clear_vars = element_row("首消全消(剩餘須為 0)")
-        frame, self.enh_vars = element_row("強化珠盾(需消到該屬強化)")
-        ttk.Checkbutton(frame, text="五色", variable=v["enh_five"]).pack(side="left")
+        def element_row(row, title):
+            ttk.Label(grid, text=title).grid(row=row, column=0, sticky="w")
+            flags = [tk.BooleanVar() for _ in ELEMENT_NAMES]
+            for col, var in enumerate(flags, 1):
+                ttk.Checkbutton(grid, variable=var).grid(row=row, column=col)
+            return flags
+
+        self.require_vars = element_row(1, "兼消(需消到)")
+        self.clear_vars = element_row(2, "全消(剩 0)")
+        self.forbid_vars = element_row(3, "禁消(不可首消)")
+        self.enh_vars = element_row(4, "消到強化珠")
+        ttk.Checkbutton(grid, text="五色強化", variable=v["enh_five"]).grid(
+            row=5, column=0, columnspan=4, sticky="w")
 
         box = ttk.LabelFrame(parent, text="指定形狀", padding=3)
         box.pack(fill="x")
@@ -180,7 +190,9 @@ class App:
         ttk.Checkbutton(parent, text="干擾珠避讓/鎖定(冰凍、風化)",
                         variable=v["avoid"]).pack(anchor="w", pady=2)
 
-        for var in list(v.values()) + self.require_vars + self.clear_vars + self.enh_vars:
+        self.flag_vars = self.require_vars + self.clear_vars + self.forbid_vars + self.enh_vars
+        self.defaults = {key: var.get() for key, var in v.items()}
+        for var in list(v.values()) + self.flag_vars:
             var.trace_add("write", lambda *_: self.invalidate())
 
     def read_goals(self):
@@ -209,7 +221,7 @@ class App:
         return solver.Goals(
             combo_mode=v["combo_mode"].get(), combo_exact=exact,
             require_elements=picked(self.require_vars), clear_elements=picked(self.clear_vars),
-            enhanced_elements=picked(self.enh_vars), enhanced_five=v["enh_five"].get(),
+            enhanced_elements=picked(self.enh_vars), forbid_elements=picked(self.forbid_vars), enhanced_five=v["enh_five"].get(),
             shape={"無": "", "五連珠": "line5", "橫排": "row"}[v["shape"].get()],
             shape_element=ELEMENT_NAMES.index(elem) if elem in ELEMENT_NAMES else -1,
             crosses=tuple(ELEMENT_NAMES.index(n) if n in ELEMENT_NAMES else -1
@@ -242,6 +254,7 @@ class App:
     def refresh_buttons(self):
         def state(on):
             return "normal" if on and not self.busy else "disabled"
+        self.btn_reset.config(state=state(True))
         self.btn_calib.config(state=state(True))
         self.btn_capture.config(state=state(True))
         # 尚未擷取時保持可按,點擊後以提示窗說明;有低信心格時停用
@@ -462,6 +475,21 @@ class App:
         self.invalidate()
         self.redraw()
 
+    def reset_defaults(self):
+        """所有盾牌與標記回到預設;保留校準座標、學習樣本與珠子屬性修正。"""
+        for key, value in self.defaults.items():
+            self.vars[key].set(value)
+        for var in self.flag_vars:
+            var.set(False)
+        self.marks = {"start": -1, "end": -1}
+        for cell in self.cells or []:
+            cell.puzzle = cell.electric = False
+        self.mode.set("element")
+        self.brush.set(0)
+        self.invalidate()
+        self.redraw()
+        self.set_status("已回復預設值")
+
     def clear_samples(self):
         if messagebox.askyesno("確認", f"刪除全部 {len(self.store.items)} 個學習樣本?"):
             self.store.clear()
@@ -584,6 +612,7 @@ class App:
             x, y = (i % COLS) * px, (i // COLS) * px
             tags = "".join(t for t, on in (("強", cell.enhanced), ("問", cell.question),
                                            ("凍", cell.frozen), ("風", cell.weathered),
+                                           ("電", cell.electric),
                                            ("圖", cell.puzzle)) if on)
             cv.create_rectangle(x + 2, y + 2, x + 26, y + 22, fill=ELEMENT_COLORS[cell.element],
                                 outline="white")
