@@ -87,6 +87,65 @@ class Search(unittest.TestCase):
         self.assertIsNone(solver.solve(cells, solver.Goals()))
 
 
+class CrossShield(unittest.TestCase):
+    def test_match_and_merge(self):
+        # 兩個分開的水十字 = 2 組
+        two = board("FWFFWF", "WWWWWW", "GWGGWG", "LDHLDH", "DHLDHL")
+        g = groups(two)
+        self.assertEqual(len(g), 1)  # 第 2 列整排相連,併成 1 組
+        self.assertEqual(len(solver.match_crosses(g, (0, 0), False)), 1)
+        apart = board("FWFGLD", "WWWDHG", "GWGFWL", "LDHWWW", "DHLGWF")
+        g = groups(apart)
+        self.assertEqual(len(solver.match_crosses(g, (0, 0), False)), 2)
+        self.assertEqual(len(solver.match_crosses(g, (0, 1), False)), 1)
+
+    def test_exact(self):
+        big = board("FWFGLD", "WWWWHG", "GWGFDL", "LDHLDH", "DHLDHL")
+        self.assertEqual(len(solver.match_crosses(groups(big), (0,), False)), 1)
+        self.assertEqual(solver.match_crosses(groups(big), (0,), True), {})
+
+    def test_search_two_crosses(self):
+        cells = board("WFGWDF", "FWLWFW", "GFWHFL", "WDFGWF", "FHWLGW")
+        goals = solver.Goals(crosses=(0, 1))
+        sol = solver.solve(cells, goals, beam_width=1500, max_steps=50, time_limit=20)
+        self.assertEqual([ok for _, ok in sol.status], [True, True], sol.status)
+        final = solver.apply_path(cells, sol.path)
+        self.assertEqual(len(solver.match_crosses(groups(final), (0, 1), False)), 2)
+        self.assertEqual(sorted(c.element for c in final), sorted(c.element for c in cells))
+
+    def test_puzzle_stays_in_place(self):
+        cells = [Cell(**vars(c)) for c in RANDOM]
+        cells[0].puzzle = True
+        final = solver.apply_path(cells, [0, 1, 2])
+        self.assertTrue(final[0].puzzle)
+        self.assertFalse(final[2].puzzle)
+        self.assertEqual(final[2].element, cells[0].element)
+
+
+class StartAndCount(unittest.TestCase):
+    def test_fixed_start_and_end(self):
+        for start, end in ((0, 29), (14, 14), (29, 0), (5, 6)):
+            goals = solver.Goals(start_cell=start, end_cell=end)
+            sol = solver.solve(RANDOM, goals, beam_width=600, max_steps=40, time_limit=20)
+            self.assertEqual((sol.path[0], sol.path[-1]), (start, end))
+            self.assertTrue(all(ok for _, ok in sol.status))
+            self.assertGreaterEqual(sol.combos, 3)
+
+    def test_blocked_start(self):
+        cells = [Cell(**vars(c)) for c in RANDOM]
+        cells[3].frozen = True
+        self.assertIsNone(solver.solve(cells, solver.Goals(start_cell=3)))
+
+    def test_count_shield(self):
+        for op, n in ((">=", 18), ("==", 9), ("<=", 6)):
+            goals = solver.Goals(count_op=op, count_n=n)
+            sol = solver.solve(RANDOM, goals, beam_width=1500, max_steps=40, time_limit=20)
+            self.assertTrue(sol.status[0][1], (op, n, sol.status))
+            final = solver.apply_path(RANDOM, sol.path)
+            total = sum(solver.popcount(m) for _, m in groups(final))
+            self.assertTrue({">=": total >= n, "==": total == n, "<=": total <= n}[op])
+
+
 class Vision(unittest.TestCase):
     def synthetic(self):
         hues = [105, 3, 60, 25, 140, 165]
