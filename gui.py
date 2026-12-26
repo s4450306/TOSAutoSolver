@@ -19,7 +19,8 @@ from board import CELLS, COLS, ELEMENT_NAMES, ROWS, Cell
 ELEMENT_COLORS = ["#1e88e5", "#e53935", "#43a047", "#f9a825", "#8e24aa", "#ec407a", "#757575"]
 NAMES = ELEMENT_NAMES + ["?"]
 MODES = [("修正屬性", "element"), ("標記拼圖格", "puzzle"), ("問號珠", "question"),
-         ("冰凍珠", "frozen"), ("風化珠", "weathered"), ("強化珠", "enhanced")]
+         ("冰凍珠", "frozen"), ("風化珠", "weathered"), ("強化珠", "enhanced"),
+         ("起點", "start"), ("終點", "end")]
 
 
 class App:
@@ -31,6 +32,7 @@ class App:
         self.cell_images = None
         self.board_img = None      # 擷取時的盤面原圖
         self.solution = None
+        self.marks = {"start": -1, "end": -1}  # 起始盾位置,換盤面後保留
         self.busy = False
         self.revision = 0          # 盤面/條件版本號
         self.stop_event = threading.Event()
@@ -63,7 +65,7 @@ class App:
         bar = ttk.Frame(left)
         bar.pack(anchor="w")
         for text, value in MODES:
-            ttk.Radiobutton(bar, text=text, value=value, variable=self.mode).pack(side="left", padx=3)
+            ttk.Radiobutton(bar, text=text, value=value, variable=self.mode).pack(side="left", padx=1)
         brush_bar = ttk.Frame(left)
         brush_bar.pack(anchor="w", pady=4)
         ttk.Label(brush_bar, text="修正屬性用:").pack(side="left")
@@ -71,6 +73,16 @@ class App:
         for i, name in enumerate(ELEMENT_NAMES + ["未知"]):
             tk.Radiobutton(brush_bar, text=name, value=i, variable=self.brush, indicatoron=False,
                            width=4, selectcolor=ELEMENT_COLORS[i]).pack(side="left", padx=1)
+        view_bar = ttk.Frame(left)
+        view_bar.pack(anchor="w", pady=(0, 4))
+        ttk.Label(view_bar, text="預覽:").pack(side="left")
+        self.view = tk.StringVar(value="path")
+        self.view_buttons = []
+        for text, value in (("目前盤面與路徑", "path"), ("轉珠完成畫面", "final")):
+            button = ttk.Radiobutton(view_bar, text=text, value=value, variable=self.view,
+                                     command=self.redraw, state="disabled")
+            button.pack(side="left", padx=4)
+            self.view_buttons.append(button)
         self.canvas = tk.Canvas(left, width=COLS * self.px, height=ROWS * self.px,
                                 bg="#222", highlightthickness=0)
         self.canvas.pack()
@@ -93,6 +105,7 @@ class App:
         extra = ttk.Frame(btns)
         extra.pack(fill="x")
         ttk.Button(extra, text="清除拼圖格", command=self.clear_puzzle).pack(side="left", expand=True, fill="x")
+        ttk.Button(extra, text="清除起終點", command=self.clear_marks).pack(side="left", expand=True, fill="x")
         ttk.Button(extra, text="清除學習樣本", command=self.clear_samples).pack(side="left", expand=True, fill="x")
         self._build_shields(right)
 
@@ -104,16 +117,28 @@ class App:
         v = self.vars = {
             "combo_mode": tk.StringVar(value="max"), "combo_exact": tk.StringVar(value="5"),
             "enh_five": tk.BooleanVar(), "shape": tk.StringVar(value="無"),
-            "shape_elem": tk.StringVar(value="任意"), "puzzle": tk.BooleanVar(),
+            "shape_elem": tk.StringVar(value="任意"),
+            "cross1": tk.StringVar(value="無"), "cross2": tk.StringVar(value="無"),
+            "cross_exact": tk.BooleanVar(), "puzzle": tk.BooleanVar(),
             "puzzle_same": tk.BooleanVar(), "puzzle_group": tk.BooleanVar(),
             "avoid": tk.BooleanVar(value=True),
+            "count_op": tk.StringVar(value="不限"), "count_n": tk.StringVar(value="15"),
         }
-        box = ttk.LabelFrame(parent, text="首消 Combo 盾", padding=3)
+        box = ttk.LabelFrame(parent, text="首消 Combo / 粒數盾", padding=3)
         box.pack(fill="x")
-        ttk.Radiobutton(box, text="高 Combo", value="max", variable=v["combo_mode"]).pack(side="left")
-        ttk.Radiobutton(box, text="剛好", value="exact", variable=v["combo_mode"]).pack(side="left")
-        ttk.Spinbox(box, from_=0, to=10, width=4, textvariable=v["combo_exact"]).pack(side="left")
-        ttk.Label(box, text="C").pack(side="left")
+        combo_row, count_row = ttk.Frame(box), ttk.Frame(box)
+        combo_row.pack(anchor="w")
+        count_row.pack(anchor="w")
+        ttk.Label(count_row, text="首消總粒數").pack(side="left")
+        ttk.Combobox(count_row, state="readonly", width=5, textvariable=v["count_op"],
+                     values=["不限", "至少", "剛好", "至多"]).pack(side="left", padx=3)
+        ttk.Spinbox(count_row, from_=3, to=30, width=4,
+                    textvariable=v["count_n"]).pack(side="left")
+        ttk.Label(count_row, text="粒").pack(side="left")
+        ttk.Radiobutton(combo_row, text="高 Combo", value="max", variable=v["combo_mode"]).pack(side="left")
+        ttk.Radiobutton(combo_row, text="剛好", value="exact", variable=v["combo_mode"]).pack(side="left")
+        ttk.Spinbox(combo_row, from_=0, to=10, width=4, textvariable=v["combo_exact"]).pack(side="left")
+        ttk.Label(combo_row, text="C").pack(side="left")
 
         def element_row(title):
             frame = ttk.LabelFrame(parent, text=title, padding=3)
@@ -131,10 +156,21 @@ class App:
         box = ttk.LabelFrame(parent, text="指定形狀", padding=3)
         box.pack(fill="x")
         ttk.Combobox(box, state="readonly", width=8, textvariable=v["shape"],
-                     values=["無", "五連珠", "十字", "橫排"]).pack(side="left")
+                     values=["無", "五連珠", "橫排"]).pack(side="left")
         ttk.Label(box, text=" 屬性").pack(side="left")
         ttk.Combobox(box, state="readonly", width=6, textvariable=v["shape_elem"],
                      values=["任意"] + ELEMENT_NAMES).pack(side="left")
+
+        box = ttk.LabelFrame(parent, text="十字盾(可選 1 或 2 組)", padding=3)
+        box.pack(fill="x")
+        row = ttk.Frame(box)
+        row.pack(anchor="w")
+        for title, key in (("第1組", "cross1"), ("第2組", "cross2")):
+            ttk.Label(row, text=title).pack(side="left")
+            ttk.Combobox(row, state="readonly", width=5, textvariable=v[key],
+                         values=["無", "任意"] + ELEMENT_NAMES).pack(side="left", padx=(2, 8))
+        ttk.Checkbutton(box, text="十字須剛好 5 顆(不可多連)",
+                        variable=v["cross_exact"]).pack(anchor="w")
 
         box = ttk.LabelFrame(parent, text="純拼圖盾(先在盤面標記格子)", padding=3)
         box.pack(fill="x")
@@ -159,13 +195,28 @@ class App:
         def picked(flags):
             return {i for i, f in enumerate(flags) if f.get()}
 
+        count_op = {"不限": "", "至少": ">=", "剛好": "==", "至多": "<="}[v["count_op"].get()]
+        count_n = 0
+        if count_op:
+            try:
+                count_n = int(v["count_n"].get())
+            except ValueError:
+                count_n = -1
+            if not 0 <= count_n <= 30:
+                raise ValueError("首消粒數請輸入 0~30 的整數。")
+
         elem = v["shape_elem"].get()
         return solver.Goals(
             combo_mode=v["combo_mode"].get(), combo_exact=exact,
             require_elements=picked(self.require_vars), clear_elements=picked(self.clear_vars),
             enhanced_elements=picked(self.enh_vars), enhanced_five=v["enh_five"].get(),
-            shape={"無": "", "五連珠": "line5", "十字": "cross", "橫排": "row"}[v["shape"].get()],
+            shape={"無": "", "五連珠": "line5", "橫排": "row"}[v["shape"].get()],
             shape_element=ELEMENT_NAMES.index(elem) if elem in ELEMENT_NAMES else -1,
+            crosses=tuple(ELEMENT_NAMES.index(n) if n in ELEMENT_NAMES else -1
+                          for n in (v["cross1"].get(), v["cross2"].get()) if n != "無"),
+            cross_exact=v["cross_exact"].get(),
+            start_cell=self.marks["start"], end_cell=self.marks["end"],
+            count_op=count_op, count_n=count_n,
             puzzle=v["puzzle"].get(), puzzle_same_element=v["puzzle_same"].get(),
             puzzle_single_group=v["puzzle_group"].get(), avoid_interference=v["avoid"].get())
 
@@ -196,6 +247,10 @@ class App:
         # 尚未擷取時保持可按,點擊後以提示窗說明;有低信心格時停用
         self.btn_solve.config(state=state(not self.low_cells()))
         self.btn_run.config(state=state(self.solution is not None))
+        for button in self.view_buttons:
+            button.config(state="normal" if self.solution else "disabled")
+        if not self.solution:
+            self.view.set("path")
 
     def on_tk_error(self, exc_type, exc, tb):
         logging.error("介面錯誤", exc_info=(exc_type, exc, tb))
@@ -371,12 +426,18 @@ class App:
             return
         if self.busy:
             return
+        if self.showing_final():
+            self.set_status("完成畫面僅供預覽,請切回「目前盤面與路徑」再修改")
+            return
         c, r = event.x // self.px, event.y // self.px
         if not (0 <= r < ROWS and 0 <= c < COLS):
             return
-        cell: Cell = self.cells[r * COLS + c]
+        index = r * COLS + c
+        cell: Cell = self.cells[index]
         mode = self.mode.get()
-        if mode == "element":
+        if mode in self.marks:  # 起點/終點各一格,再點一次取消
+            self.marks[mode] = -1 if self.marks[mode] == index else index
+        elif mode == "element":
             cell.element = self.brush.get()
             cell.confirmed = cell.edited = True
         elif mode == "puzzle":
@@ -393,6 +454,11 @@ class App:
     def clear_puzzle(self):
         for cell in self.cells or []:
             cell.puzzle = False
+        self.invalidate()
+        self.redraw()
+
+    def clear_marks(self):
+        self.marks = {"start": -1, "end": -1}
         self.invalidate()
         self.redraw()
 
@@ -419,7 +485,11 @@ class App:
                              self.cfg["confidence_threshold"])
         except OSError:
             logging.exception("學習樣本寫入失敗")
-        warns = solver.Evaluator(self.cells, goals).warnings()
+        evaluator = solver.Evaluator(self.cells, goals)
+        if any(i >= 0 and evaluator.blocked >> i & 1 for i in (goals.start_cell, goals.end_cell)):
+            messagebox.showwarning("無法分析", "起點或終點是冰凍/風化珠,請確認標記。")
+            return
+        warns = evaluator.warnings()
         if warns and not messagebox.askyesno(
                 "條件可能無法達成", "\n".join(warns) + "\n\n仍要搜尋最接近的路徑嗎?"):
             return
@@ -430,8 +500,11 @@ class App:
         self.redraw()
         self.set_status("分析路徑中…")
         revision = self.revision
+        search_cfg = dict(cfg)
+        if goals.crosses or goals.count_op or goals.end_cell >= 0:  # 這些盾常需較長路徑
+            search_cfg["max_steps"] = max(cfg["max_steps"], 50)
         self.run_worker("solved", lambda: (revision, solver.solve(
-            cells, goals, int(cfg["beam_width"]), controller.max_steps_within_time(cfg),
+            cells, goals, int(cfg["beam_width"]), controller.max_steps_within_time(search_cfg),
             cfg["search_time_limit"], self.stop_event)))
 
     def on_solved(self, result):
@@ -443,6 +516,8 @@ class App:
             self.set_status("分析已中止或沒有可走的路徑")
             return
         self.solution = sol
+        self.view.set("path")
+        self.refresh_buttons()
         lines = [f"預估步數:{sol.steps}    首消 Combo:{sol.combos}    搜尋耗時:{sol.elapsed:.1f} 秒"]
         lines.append("盾牌:" + ("  ".join(f"{'✓' if ok else '✗'} {n}" for n, ok in sol.status) or "未勾選"))
         self.result_label.config(text="\n".join(lines))
@@ -484,18 +559,28 @@ class App:
         self.run_worker("dragged", job)
 
     # ------------------------------------------------------------ 繪圖
+    def showing_final(self):
+        return self.solution is not None and self.view.get() == "final"
+
     def redraw(self):
         cv, px = self.canvas, self.px
         cv.delete("all")
         if not self.cells:
             cv.create_text(COLS * px / 2, ROWS * px / 2, fill="white", text="尚未擷取畫面")
             return
-        rgb = cv2.cvtColor(self.board_img, cv2.COLOR_BGR2RGB)
+        final = self.showing_final()
+        board_img, cells = self.board_img, self.cells
+        if final:  # 依路徑重排每一格影像與狀態
+            order = solver.final_order(self.solution.path)
+            board_img = np.vstack([np.hstack([self.cell_images[order[r * COLS + c]]
+                                              for c in range(COLS)]) for r in range(ROWS)])
+            cells = solver.apply_path(self.cells, self.solution.path)
+        rgb = cv2.cvtColor(board_img, cv2.COLOR_BGR2RGB)
         rgb = cv2.resize(rgb, (COLS * px, ROWS * px))
         self.photo = ImageTk.PhotoImage(Image.fromarray(rgb))
         cv.create_image(0, 0, anchor="nw", image=self.photo)
         low = set(self.low_cells())
-        for i, cell in enumerate(self.cells):
+        for i, cell in enumerate(cells):
             x, y = (i % COLS) * px, (i // COLS) * px
             tags = "".join(t for t, on in (("強", cell.enhanced), ("問", cell.question),
                                            ("凍", cell.frozen), ("風", cell.weathered),
@@ -510,10 +595,54 @@ class App:
             if cell.puzzle:
                 cv.create_rectangle(x + 5, y + 5, x + px - 5, y + px - 5,
                                     outline="#00e5ff", width=3, dash=(6, 3))
+            for key, text, color in (("start", "起點", "#00e676"), ("end", "終點", "#ff9100")):
+                if self.marks[key] == i:
+                    inset = 8 if key == "start" else 13  # 同一格時兩框都看得到
+                    cv.create_rectangle(x + inset, y + inset, x + px - inset, y + px - inset,
+                                        outline=color, width=4)
+                    tx = x + px - 20
+                    ty = y + 13 if key == "start" else y + px - 13
+                    cv.create_rectangle(tx - 18, ty - 10, tx + 18, ty + 10, fill=color, outline="")
+                    cv.create_text(tx, ty, text=text, fill="black")
             if i in low:
                 cv.create_rectangle(x + 2, y + 2, x + px - 2, y + px - 2, outline="red", width=5)
-        if self.solution:
+        if final:
+            self.draw_matches(cells)
+        elif self.solution:
             self.draw_path(self.solution.path)
+
+    def draw_matches(self, cells):
+        """完成畫面:框出首消的每組 Combo 並編號,其餘格子調暗。"""
+        cv, px = self.canvas, self.px
+        groups = solver.find_groups(solver.Evaluator(cells, solver.Goals()).start_masks)
+        cleared = 0
+        for _, mask in groups:
+            cleared |= mask
+        for i in range(CELLS):
+            if not cleared >> i & 1:
+                x, y = (i % COLS) * px, (i // COLS) * px
+                cv.create_rectangle(x, y, x + px, y + px, fill="black", stipple="gray50",
+                                    outline="")
+        for number, (_, mask) in enumerate(groups, 1):
+            members = [i for i in range(CELLS) if mask >> i & 1]
+            cross = any(p & mask == p for p in solver.CROSSES)
+            color = "#ffeb3b" if cross else "white"  # 十字組用黃框
+            for i in members:
+                r, c = divmod(i, COLS)
+                x, y = c * px + 3, r * px + 3
+                x2, y2 = (c + 1) * px - 3, (r + 1) * px - 3
+                # 只畫組別外圍的邊
+                for outside, line in ((r == 0 or i - COLS not in members, (x, y, x2, y)),
+                                      (r == ROWS - 1 or i + COLS not in members, (x, y2, x2, y2)),
+                                      (c == 0 or i - 1 not in members, (x, y, x, y2)),
+                                      (c == COLS - 1 or i + 1 not in members, (x2, y, x2, y2))):
+                    if outside:
+                        cv.create_line(*line, fill=color, width=4)
+            r, c = divmod(members[0], COLS)
+            label = f"{number} 十" if cross else str(number)
+            x, y = (c + 0.5) * px, (r + 0.5) * px
+            cv.create_oval(x - 18, y - 14, x + 18, y + 14, fill="black", outline="white", width=2)
+            cv.create_text(x, y, text=label, fill="white", font=("Arial", 12, "bold"))
 
     def draw_path(self, path):
         """綠→紅漸層路徑;重複經過的格子稍微錯開。"""
