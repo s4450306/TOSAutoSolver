@@ -210,6 +210,21 @@ class ElectricAndForbid(unittest.TestCase):
         self.assertTrue(solver.Evaluator(RANDOM, goals).warnings())
 
 
+class Strict(unittest.TestCase):
+    def test_retry_until_passed(self):
+        goals = solver.Goals(count_op=">=", count_n=18)
+        sol = solver.solve(RANDOM, goals, beam_width=50, max_steps=40, time_limit=10,
+                           require_all=True, strict_limit=40)
+        self.assertTrue(solver.all_passed(sol), sol.status)
+
+    def test_impossible_reports_failure(self):
+        goals = solver.Goals(count_op=">=", count_n=30)
+        sol = solver.solve(RANDOM, goals, beam_width=30, max_steps=8, time_limit=2,
+                           require_all=True, strict_limit=8)
+        self.assertFalse(solver.all_passed(sol))
+        self.assertFalse(solver.all_passed(None))
+
+
 class Vision(unittest.TestCase):
     def synthetic(self):
         hues = [105, 3, 60, 25, 140, 165]

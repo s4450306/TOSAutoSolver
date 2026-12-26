@@ -525,8 +525,38 @@ def _beam(ev, starts, adj, beam_width, max_steps, deadline, stop_event, target=N
     return best
 
 
-def solve(cells, goals: Goals, beam_width=1500, max_steps=50, time_limit=6.0, stop_event=None):
-    """搜尋轉珠路徑。回傳 Solution;被中止或無路可走時回傳 None。
+def all_passed(solution):
+    return solution is not None and all(ok for _, ok in solution.status)
+
+
+def solve(cells, goals: Goals, beam_width=1500, max_steps=50, time_limit=6.0, stop_event=None,
+          require_all=False, strict_limit=90.0):
+    """搜尋轉珠路徑。require_all 時,未全部達成就加大搜尋範圍重試。
+
+    仍可能回傳未達成的最佳路徑,呼叫端須用 all_passed() 把關。
+    """
+    t0 = time.perf_counter()
+    best = _search(cells, goals, beam_width, max_steps, time_limit, stop_event)
+    if not require_all:
+        return best
+    for scale in (2, 4, 8):
+        remaining = strict_limit - (time.perf_counter() - t0)
+        if all_passed(best) or remaining <= 1:
+            break
+        found = _search(cells, goals, beam_width * scale, max_steps,
+                        min(remaining, time_limit * scale), stop_event)
+        if stop_event is not None and stop_event.is_set():
+            return None
+        if found and (best is None or sum(ok for _, ok in found.status)
+                      > sum(ok for _, ok in best.status)):
+            best = found
+    if best:
+        best.elapsed = time.perf_counter() - t0
+    return best
+
+
+def _search(cells, goals, beam_width, max_steps, time_limit, stop_event):
+    """單輪搜尋。回傳 Solution;被中止或無路可走時回傳 None。
 
     有形狀盾或電擊珠時,先針對幾組最有希望的擺放位置逐一搜尋,最後再做一次一般搜尋。
     """

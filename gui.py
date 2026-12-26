@@ -109,6 +109,8 @@ class App:
         ttk.Label(row, text="轉珠秒數").pack(side="left")
         self.seconds_box = ttk.Spinbox(row, from_=2, to=60, increment=0.5, width=5)
         self.seconds_box.pack(side="left", padx=4)
+        self.strict_box = ttk.Checkbutton(row, text="盾牌必達")
+        self.strict_box.pack(side="left")
         row = ttk.Frame(btns)
         row.pack(fill="x", pady=2)
         self.slot_box = ttk.Combobox(row, state="readonly", width=14)
@@ -135,6 +137,7 @@ class App:
         ttk.Button(extra, text="清除學習樣本", command=self.clear_samples).pack(side="left", expand=True, fill="x")
         self._build_shields(right)
         self.seconds_box.config(textvariable=self.vars["seconds"])
+        self.strict_box.config(variable=self.vars["strict"])
         self.refresh_slots(0)
 
         self.status = tk.StringVar()
@@ -152,6 +155,7 @@ class App:
             "puzzle_same": tk.BooleanVar(), "puzzle_group": tk.BooleanVar(),
             "role": tk.StringVar(value="無"), "role_elem": tk.StringVar(value="水"),
             "role_clear": tk.BooleanVar(value=True), "avoid": tk.BooleanVar(value=True),
+            "strict": tk.BooleanVar(),
             "seconds": tk.StringVar(value="4.5"),
         }
         book = ttk.Notebook(parent)
@@ -290,7 +294,7 @@ class App:
     def update_summary(self):
         """列出已啟用的條件,避免在另一個分頁的設定被忘記。"""
         v = self.vars
-        on = []
+        on = ["必達"] if v["strict"].get() else []
         if v["combo_mode"].get() == "exact":
             on.append("剛好C")
         if v["count_op"].get() != "不限":
@@ -390,6 +394,9 @@ class App:
             self.redraw()
         self.refresh_buttons()
 
+    def blocked_by_strict(self):
+        return bool(self.vars["strict"].get()) and not solver.all_passed(self.solution)
+
     def refresh_buttons(self):
         def state(on):
             return "normal" if on and not self.busy else "disabled"
@@ -400,7 +407,7 @@ class App:
         self.btn_capture.config(state=state(True))
         # 尚未擷取時保持可按,點擊後以提示窗說明;有低信心格時停用
         self.btn_solve.config(state=state(not self.low_cells()))
-        self.btn_run.config(state=state(self.solution is not None))
+        self.btn_run.config(state=state(self.solution is not None and not self.blocked_by_strict()))
         for button in self.view_buttons:
             button.config(state="normal" if self.solution else "disabled")
         if not self.solution:
@@ -698,6 +705,12 @@ class App:
             messagebox.showwarning("無法分析", "、".join(blocked) + "是不能碰的珠子(電擊/冰凍/風化)。")
             return
         warns = evaluator.warnings()
+        strict = self.vars["strict"].get()
+        impossible = [w for w in warns if "會被忽略" not in w]
+        if strict and impossible:
+            messagebox.showwarning("盾牌無法達成", "\n".join(impossible)
+                                   + "\n\n請調整條件,或關閉「盾牌必達」。")
+            return
         if warns and not messagebox.askyesno(
                 "條件可能無法達成", "\n".join(warns) + "\n\n仍要搜尋最接近的路徑嗎?"):
             return
@@ -715,10 +728,11 @@ class App:
         self.stop_event.clear()
         self.solution = None
         self.redraw()
-        self.set_status(f"分析路徑中…最多 {steps} 步,最久約 {budget:.0f} 秒(F12 中止)")
+        longest = "90" if strict else f"{budget:.0f}"
+        self.set_status(f"分析路徑中…最多 {steps} 步,最久約 {longest} 秒(F12 中止)")
         revision = self.revision
         self.run_worker("solved", lambda: (revision, goals, solver.solve(
-            cells, goals, int(cfg["beam_width"]), steps, budget, self.stop_event)))
+            cells, goals, int(cfg["beam_width"]), steps, budget, self.stop_event, strict)))
 
     def on_solved(self, result):
         revision, goals, sol = result
@@ -738,13 +752,22 @@ class App:
             lines.append(f"起手:把第 {goals.role_col + 1} 位角色往下拉進盤面(S 點)")
         self.result_label.config(text="\n".join(lines))
         self.redraw()
-        self.set_status("分析完成,請確認路徑後再按開始")
+        if self.blocked_by_strict():
+            self.set_status("盾牌未全部達成,已鎖定開始轉珠")
+            messagebox.showwarning(
+                "盾牌未全部達成", "找不到全部達成的路徑,畫面顯示的是最接近的結果(僅供預覽)。\n"
+                "可以增加轉珠秒數(不超過遊戲時間)、減少條件,或換一版再試。")
+        else:
+            self.set_status("分析完成,請確認路徑後再按開始")
 
     # ------------------------------------------------------------ 轉珠
     def start_drag(self):
         sol = self.solution
         if not sol or self.board_img is None:
             messagebox.showinfo("尚無路徑", "請先完成分析。")
+            return
+        if self.blocked_by_strict():
+            messagebox.showwarning("盾牌必達", "有盾牌未達成,不能開始轉珠。")
             return
         if self.dragger is None:
             messagebox.showwarning("不支援", "自動轉珠僅支援 Windows。")
