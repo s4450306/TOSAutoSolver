@@ -1,0 +1,161 @@
+"""核心邏輯測試:python -m unittest discover -s tests -v"""
+import os
+import sys
+import tempfile
+import threading
+import unittest
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import config  # noqa: E402
+import controller  # noqa: E402
+import solver  # noqa: E402
+import vision  # noqa: E402
+from board import Cell  # noqa: E402
+
+CODE = {"W": 0, "F": 1, "G": 2, "L": 3, "D": 4, "H": 5, "?": 6}
+
+
+def board(*rows):
+    return [Cell(element=CODE[ch], confidence=1.0) for row in rows for ch in row]
+
+
+def groups(cells):
+    return solver.find_groups(solver.Evaluator(cells, solver.Goals()).start_masks)
+
+
+RANDOM = board("WFGLDH", "FGLDHW", "GWFHWL", "LDWGFD", "WHFLGF")
+
+
+class MatchRules(unittest.TestCase):
+    def test_no_match(self):
+        self.assertEqual(groups(board("WWFFGG", "FFGGWW", "WWFFGG", "FFGGWW", "WWFFGG")), [])
+
+    def test_adjacent_same_color_merge(self):
+        cells = board("WWWFGL", "WWWGLF", "FGLDHD", "GLDHFH", "LDHFGF")
+        self.assertEqual(len(groups(cells)), 1)
+
+    def test_separate_and_no_wrap(self):
+        cells = board("FGLDWW", "WDHFGL", "FGLDHF", "GLDHFG", "LDHFGL")
+        self.assertEqual(groups(cells), [])  # 跨列不可相連
+        cells = board("WWWFFF", "GLDHGL", "WWWFGL", "GLDHGD", "LDHFDH")
+        self.assertEqual(len(groups(cells)), 4)
+
+
+class Search(unittest.TestCase):
+    def check_legal(self, sol, blocked=()):
+        for a, b in zip(sol.path, sol.path[1:]):
+            self.assertIn(b, list(solver.neighbors(a)))
+        self.assertFalse(set(sol.path) & set(blocked))
+
+    def test_finds_combos_and_replay(self):
+        goals = solver.Goals()
+        sol = solver.solve(RANDOM, goals, beam_width=200, max_steps=25, time_limit=5)
+        self.assertGreaterEqual(sol.combos, 3)
+        self.check_legal(sol)
+        masks = solver.Evaluator(RANDOM, goals).start_masks
+        for a, b in zip(sol.path, sol.path[1:]):
+            masks = solver.swap(masks, a, b)
+        self.assertEqual(len(solver.find_groups(masks)), sol.combos)
+
+    def test_blocked_cells(self):
+        cells = [Cell(**vars(c)) for c in RANDOM]
+        cells[7].frozen = cells[20].weathered = True
+        sol = solver.solve(cells, solver.Goals(), beam_width=100, max_steps=20, time_limit=5)
+        self.check_legal(sol, blocked=(7, 20))
+
+    def test_exact_combo_and_full_clear(self):
+        goals = solver.Goals(combo_mode="exact", combo_exact=2, clear_elements={0})
+        sol = solver.solve(RANDOM, goals, beam_width=1500, max_steps=30, time_limit=30)
+        self.assertTrue(all(ok for _, ok in sol.status), sol.status)
+
+    def test_puzzle(self):
+        cells = [Cell(**vars(c)) for c in RANDOM]
+        for i in (24, 25, 26):
+            cells[i].puzzle = True
+        sol = solver.solve(cells, solver.Goals(puzzle=True), beam_width=1500, max_steps=30, time_limit=30)
+        self.assertIn(("拼圖盾", True), sol.status)
+
+    def test_stop_and_all_blocked(self):
+        ev = threading.Event()
+        ev.set()
+        self.assertIsNone(solver.solve(RANDOM, solver.Goals(), stop_event=ev))
+        cells = [Cell(element=0, frozen=True) for _ in range(30)]
+        self.assertIsNone(solver.solve(cells, solver.Goals()))
+
+
+class Vision(unittest.TestCase):
+    def synthetic(self):
+        hues = [105, 3, 60, 25, 140, 165]
+        img = np.full((500, 600, 3), 30, np.uint8)
+        expected = []
+        for i in range(30):
+            e = i % 6
+            expected.append(e)
+            color = cv2.cvtColor(np.uint8([[[hues[e], 220, 220]]]), cv2.COLOR_HSV2BGR)[0, 0]
+            center = (i % 6 * 100 + 50, i // 6 * 100 + 50)
+            cv2.circle(img, center, 45, [int(v) for v in color], -1)
+        return img, expected
+
+    def test_hue_and_blank(self):
+        img, expected = self.synthetic()
+        with tempfile.TemporaryDirectory() as tmp:
+            cells, _ = vision.recognize(img, config.DEFAULTS, vision.TemplateStore(tmp))
+            self.assertEqual([c.element for c in cells], expected)
+            cells, _ = vision.recognize(np.zeros_like(img), config.DEFAULTS, vision.TemplateStore(tmp))
+            self.assertTrue(all(c.needs_fix(0.6) for c in cells))
+
+    def test_learned_flags(self):
+        img, _ = self.synthetic()
+        cv2.putText(img, "*", (35, 70), cv2.FONT_HERSHEY_SIMPLEX, 2, (255, 255, 255), 4)
+        with tempfile.TemporaryDirectory(prefix="中文") as tmp:
+            images = vision.split_cells(img)
+            labels = [Cell(element=i % 6, confidence=1.0) for i in range(30)]
+            labels[0].enhanced = labels[0].edited = True
+            vision.TemplateStore(tmp).learn(images, labels, 0.6)
+            cells, _ = vision.recognize(img, config.DEFAULTS, vision.TemplateStore(tmp))
+            self.assertTrue(cells[0].enhanced)
+            self.assertFalse(cells[6].enhanced)
+            self.assertFalse(cells[6].needs_fix(0.6))
+
+
+class FakeMouse:
+    def __init__(self):
+        self.log = []
+
+    def move(self, x, y):
+        self.log.append("move")
+
+    def down(self):
+        self.log.append("down")
+
+    def up(self):
+        self.log.append("up")
+
+
+class Drag(unittest.TestCase):
+    def test_release_always_and_stop(self):
+        cfg = dict(config.DEFAULTS, cell_move_ms=2, cell_pause_ms=0, hold_before_ms=1, hold_after_ms=1)
+        mouse, stop = FakeMouse(), threading.Event()
+        dragger = controller.SafeDragger(mouse, stop)
+        self.assertTrue(dragger.drag_path([(0, 0), (10, 0), (10, 10)], cfg))
+        self.assertEqual((mouse.log.count("down"), mouse.log.count("up")), (1, 1))
+        dragger.emergency_stop()
+        mouse.log.clear()
+        self.assertFalse(dragger.drag_path([(0, 0), (10, 0)], cfg))
+        self.assertEqual(mouse.log, [])
+
+    def test_stop_mid_drag(self):
+        cfg = dict(config.DEFAULTS, cell_move_ms=200)
+        mouse, stop = FakeMouse(), threading.Event()
+        dragger = controller.SafeDragger(mouse, stop)
+        threading.Timer(0.35, dragger.emergency_stop).start()
+        self.assertFalse(dragger.drag_path([(0, 0)] * 30, cfg))
+        self.assertEqual(mouse.log[-1], "up")
+
+
+if __name__ == "__main__":
+    unittest.main()
