@@ -60,6 +60,46 @@ def similarity(a, b):
     return max(0.0, min(1.0, 0.5 * float(color) + 0.5 * shape))
 
 
+def save_image(path, img):
+    """存成 PNG(支援中文路徑)。失敗時拋出 OSError。"""
+    ok, buf = cv2.imencode(".png", img)
+    if not ok:
+        raise OSError("圖片編碼失敗")
+    buf.tofile(path)
+
+
+def read_board_image(path, roi=None):
+    """讀取盤面圖片。整張模擬器截圖會依校準比例 roi 裁切;無法使用時拋出 ValueError。"""
+    try:
+        img = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
+    except (OSError, cv2.error) as e:
+        raise ValueError(f"無法讀取圖片:{e}") from e
+    if img is None:
+        raise ValueError("這個檔案不是可讀取的圖片。")
+
+    def looks_like_board(a):
+        h, w = a.shape[:2]
+        return w >= 120 and h >= 100 and 0.9 < (w / COLS) / (h / ROWS) < 1.1
+
+    if looks_like_board(img):
+        return img
+    if roi:
+        h, w = img.shape[:2]
+        x, y, rw, rh = roi
+        x, y = round(x * w), round(y * h)
+        cut = img[y:y + round(rh * h), x:x + round(rw * w)]
+        if looks_like_board(cut):
+            return cut
+    raise ValueError("圖片不是 6×5 盤面,也無法依校準位置裁切。\n"
+                     "請使用「儲存畫面圖片」存的檔案,或完整的模擬器截圖。")
+
+
+def changed_cells(a, b, threshold):
+    """回傳兩張盤面中畫面不同的格子索引。"""
+    return [i for i, (x, y) in enumerate(zip(split_cells(a), split_cells(b)))
+            if float(np.mean(cv2.absdiff(x, y)[12:-12, 12:-12])) > threshold]
+
+
 class TemplateStore:
     """學習樣本。檔名格式:屬性_旗標_時間.png(旗標 e/q/f/w/z,n 表示無)。"""
 

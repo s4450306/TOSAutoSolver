@@ -15,6 +15,7 @@ def app_dir() -> str:
 
 CONFIG_PATH = os.path.join(app_dir(), "config.json")
 TEMPLATE_DIR = os.path.join(app_dir(), "templates")
+CAPTURE_DIR = os.path.join(app_dir(), "captures")
 LOG_PATH = os.path.join(app_dir(), "tos_solver.log")
 
 DEFAULTS = {

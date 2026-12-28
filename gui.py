@@ -1,9 +1,11 @@
 """Tkinter 左右雙欄介面。"""
 import logging
+import os
 import queue
 import threading
+import time
 import tkinter as tk
-from tkinter import messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import cv2
 import numpy as np
@@ -23,7 +25,7 @@ ROLE_CHOICES = ["無", "1 隊長", "2 隊員", "3 隊員", "4 隊員", "5 隊員
 ELEMENT_COLORS = ["#1e88e5", "#e53935", "#43a047", "#f9a825", "#8e24aa", "#ec407a", "#757575"]
 NAMES = ELEMENT_NAMES + ["?"]
 MODES = [("修正屬性", "element"), ("標記拼圖格", "puzzle"), ("問號珠", "question"),
-         ("冰凍珠", "frozen"), ("風化珠", "weathered"), ("強化珠", "enhanced"), ("電擊珠", "electric"),
+         ("冰凍珠", "frozen"), ("風化珠", "weathered"), ("強化珠", "enhanced"), ("電擊珠", "electric"), ("保留珠", "keep"),
          ("起點", "start"), ("終點", "end")]
 
 
@@ -37,6 +39,7 @@ class App:
         self.board_img = None      # 擷取時的盤面原圖
         self.solution = None
         self.solution_goals = None
+        self.from_file = False     # 目前盤面是否來自圖片檔
         self.puzzle_cells = set()  # 拼圖格位置,換盤面後保留
         self.slots = presets.load_all()
         self.marks = {"start": -1, "end": -1}  # 起始盾位置,換盤面後保留
@@ -136,7 +139,12 @@ class App:
         top_row.pack(fill="x", pady=1)
         self.btn_calib.pack(side="left", expand=True, fill="x")
         self.btn_reset.pack(side="left", expand=True, fill="x")
-        for b in (self.btn_capture, self.btn_solve, self.btn_run):
+        image_row = ttk.Frame(btns)
+        self.btn_snap = ttk.Button(image_row, text="儲存畫面圖片", command=self.save_snapshot)
+        self.btn_open = ttk.Button(image_row, text="讀取圖片", command=self.open_image)
+        self.btn_snap.pack(side="left", expand=True, fill="x")
+        self.btn_open.pack(side="left", expand=True, fill="x")
+        for b in (self.btn_capture, image_row, self.btn_solve, self.btn_run):
             b.pack(fill="x", pady=1)
         extra = ttk.Frame(btns)
         extra.pack(fill="x")
@@ -167,6 +175,7 @@ class App:
             "role_clear": tk.BooleanVar(value=True), "avoid": tk.BooleanVar(value=True),
             "strict": tk.BooleanVar(),
             "diagonal": tk.BooleanVar(), "diag_ms": tk.StringVar(value="75"),
+            **{f"keep_{kind}": tk.BooleanVar() for kind in solver.KIND_NAMES},
             "seconds": tk.StringVar(value="4.5"),
         }
         book = ttk.Notebook(parent)
@@ -211,6 +220,12 @@ class App:
         self.enh_vars = element_row(4, "消到強化珠")
         ttk.Checkbutton(grid, text="五色強化", variable=v["enh_five"]).grid(
             row=5, column=0, columnspan=4, sticky="w")
+
+        box = ttk.LabelFrame(parent, text="保留不消(整類)", padding=3)
+        box.pack(fill="x")
+        for n, (kind, name) in enumerate(solver.KIND_NAMES.items()):
+            ttk.Checkbutton(box, text=name, variable=v[f"keep_{kind}"]).grid(
+                row=n // 2, column=n % 2, sticky="w", padx=4)
 
         parent = page2
         box = ttk.LabelFrame(parent, text="形狀盾(可選 1 或 2 組)", padding=3)
@@ -298,6 +313,7 @@ class App:
             role_clear=v["role_clear"].get(),
             puzzle=v["puzzle"].get(), puzzle_same_element=v["puzzle_same"].get(),
             puzzle_single_group=v["puzzle_group"].get(), avoid_interference=v["avoid"].get(),
+            keep_kinds={kind for kind in solver.KIND_NAMES if v[f"keep_{kind}"].get()},
             diagonal=diagonal, diag_cost=cost)
 
     def read_diag_ms(self):
@@ -335,6 +351,8 @@ class App:
         if v["enh_five"].get():
             on.append("五色強化")
         on += [v[f"shape{n}"].get() for n in (1, 2) if v[f"shape{n}"].get() != "無"]
+        if any(v[f"keep_{kind}"].get() for kind in solver.KIND_NAMES):
+            on.append("保留")
         if v["puzzle"].get():
             on.append("拼圖")
         if v["role"].get() != "無":
@@ -434,6 +452,8 @@ class App:
         self.btn_load.config(state=state(True))
         self.btn_calib.config(state=state(True))
         self.btn_capture.config(state=state(True))
+        self.btn_snap.config(state=state(True))
+        self.btn_open.config(state=state(True))
         # 尚未擷取時保持可按,點擊後以提示窗說明;有低信心格時停用
         self.btn_solve.config(state=state(not self.low_cells()))
         self.btn_run.config(state=state(self.solution is not None and not self.blocked_by_strict()))
@@ -625,7 +645,42 @@ class App:
             self.root.lift()
         self.load_board(img)
 
-    def load_board(self, img):
+    def save_snapshot(self):
+        """只把目前盤面存成圖片,不影響正在編輯的內容。"""
+        if not self.cfg["board_roi"]:
+            messagebox.showinfo("尚未校準", "請先按「校準盤面區間」框選盤面。")
+            return
+        try:
+            _, _, img = self._grab_board()
+            os.makedirs(config.CAPTURE_DIR, exist_ok=True)
+            name = time.strftime("board_%Y%m%d_%H%M%S") + f"_{time.time_ns() % 1000:03d}.png"
+            vision.save_image(os.path.join(config.CAPTURE_DIR, name), img)
+        except capture.CaptureError as e:
+            messagebox.showwarning("擷取失敗", str(e))
+            return
+        except OSError as e:
+            messagebox.showwarning("無法儲存", f"圖片寫入失敗:{e}")
+            return
+        finally:
+            self.root.lift()
+        self.set_status(f"已儲存 captures/{name}")
+
+    def open_image(self):
+        folder = config.CAPTURE_DIR if os.path.isdir(config.CAPTURE_DIR) else config.app_dir()
+        path = filedialog.askopenfilename(
+            parent=self.root, title="讀取盤面圖片", initialdir=folder,
+            filetypes=[("圖片", "*.png *.jpg *.jpeg *.bmp"), ("所有檔案", "*.*")])
+        if not path:
+            return
+        try:
+            img = vision.read_board_image(path, self.cfg["board_roi"])
+        except ValueError as e:
+            messagebox.showwarning("無法使用這張圖片", str(e))
+            return
+        self.load_board(img, from_file=True)
+
+    def load_board(self, img, from_file=False):
+        self.from_file = from_file
         cells, images = vision.recognize(img, self.cfg, self.store)
         for i, cell in enumerate(cells):
             cell.puzzle = i in self.puzzle_cells
@@ -670,7 +725,8 @@ class App:
         else:
             # 特殊狀態切換;不會代替「屬性確認」
             setattr(cell, mode, not getattr(cell, mode))
-            cell.edited = True
+            if mode != "keep":  # 保留是操作意圖,不是外觀,不當學習樣本
+                cell.edited = True
         self.invalidate()
         self.redraw()
         low = self.low_cells()
@@ -697,7 +753,7 @@ class App:
         self.marks = {"start": -1, "end": -1}
         self.puzzle_cells.clear()
         for cell in self.cells or []:
-            cell.puzzle = cell.electric = False
+            cell.puzzle = cell.electric = cell.keep = False
         self.mode.set("element")
         self.brush.set(0)
         self.invalidate()
@@ -815,17 +871,33 @@ class App:
         if role and self.cfg["team_row_ratio"] is None:
             messagebox.showinfo("尚未校準", "使用角色珠前,請先按「校準角色位置」。")
             return
-        self.stop_event.clear()
         reference = self.board_img
         cfg = self.cfg
+        if self.from_file:  # 圖片和現在畫面本來就可能不同(問號珠),改由使用者確認
+            try:
+                _, _, current = self._grab_board()
+            except capture.CaptureError as e:
+                messagebox.showwarning("擷取失敗", str(e))
+                return
+            finally:
+                self.root.lift()
+            differ = [i for i in vision.changed_cells(current, reference, cfg["verify_cell_diff"])
+                      if not self.cells[i].question]
+            message = "路徑是依讀取的圖片計算的。"
+            if differ:
+                message += (f"\n目前畫面有 {len(differ)} 格和圖片不同"
+                            "(蓋著問號的格子屬正常)。")
+            if not messagebox.askyesno("確認盤面", message + "\n\n確定是同一個盤面,開始轉珠?"):
+                return
+            reference = current  # 之後只檢查確認後畫面有沒有再變
+        self.stop_event.clear()
 
         def job():
             hwnd, area, now = self._grab_board()
             if now.shape != reference.shape:
                 raise RuntimeError("模擬器視窗大小已改變,請重新擷取。")
-            diffs = [float(np.mean(cv2.absdiff(a, b)[12:-12, 12:-12])) for a, b in
-                     zip(vision.split_cells(now), vision.split_cells(reference))]
-            if sum(d > cfg["verify_cell_diff"] for d in diffs) > cfg["verify_max_changed"]:
+            changed = vision.changed_cells(now, reference, cfg["verify_cell_diff"])
+            if len(changed) > cfg["verify_max_changed"]:
                 raise RuntimeError("畫面與擷取時不同,請重新擷取並分析。")
             team_y = None
             if role:
@@ -870,7 +942,7 @@ class App:
             x, y = (i % COLS) * px, (i // COLS) * px
             tags = "".join(t for t, on in (("強", cell.enhanced), ("問", cell.question),
                                            ("凍", cell.frozen), ("風", cell.weathered),
-                                           ("電", cell.electric),
+                                           ("電", cell.electric), ("留", cell.keep),
                                            ("圖", cell.puzzle)) if on)
             cv.create_rectangle(x + 2, y + 2, x + 26, y + 22, fill=ELEMENT_COLORS[cell.element],
                                 outline="white")

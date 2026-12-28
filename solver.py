@@ -14,7 +14,8 @@ _COL0 = sum(1 << (r * COLS) for r in range(ROWS))
 _NOT_FIRST = FULL & ~_COL0
 _NOT_LAST = FULL & ~(_COL0 << (COLS - 1))
 _H_START = sum(1 << (r * COLS + c) for r in range(ROWS) for c in range(COLS - 2))
-ENH, ELEC = 7, 8  # masks[0..5]=六屬性, [6]=未知, [7]=強化, [8]=電擊
+ENH, ELEC, KEEP = 7, 8, 9  # masks[0..5]=六屬性, [6]=未知, [7]=強化, [8]=電擊, [9]=保留
+KIND_NAMES = {"enhanced": "強化珠", "question": "問號珠", "frozen": "冰凍珠", "weathered": "風化珠"}
 
 
 def bit(r, c):
@@ -181,6 +182,7 @@ class Goals:
     role_col: int = -1          # 角色珠:第幾位角色(0~5 = 盤面欄),-1 = 不使用
     role_element: int = 0
     role_clear: bool = True     # 角色珠必須首消
+    keep_kinds: set = field(default_factory=set)   # 整類保留不消(KIND_NAMES 的鍵)
     diagonal: bool = False      # 允許斜轉
     diag_cost: float = 1.0      # 一個斜步耗時相當於幾個直步
 
@@ -195,13 +197,15 @@ def cell_name(i):
 class Evaluator:
     def __init__(self, cells, goals: Goals):
         self.goals = goals
-        masks = [0] * 9
+        masks = [0] * 10
         for i, c in enumerate(cells):
             masks[c.element] |= 1 << i
             if c.enhanced:
                 masks[ENH] |= 1 << i
             if c.electric:
                 masks[ELEC] |= 1 << i
+            if c.keep or any(getattr(c, kind) for kind in goals.keep_kinds):
+                masks[KEEP] |= 1 << i
         # 電擊珠:路徑一律不可碰;冰凍/風化依開關
         self.blocked = masks[ELEC]
         if goals.avoid_interference:
@@ -233,6 +237,16 @@ class Evaluator:
             out.append(f"{ELEMENT_NAMES[e]}珠設為禁消,但其他條件需要消除它")
         if g.role_col >= 0 and g.start_cell >= 0:
             out.append("使用角色珠時由角色起手,「起點」標記會被忽略")
+        if m[ELEC] & m[KEEP]:
+            out.append("有電擊珠同時被設為保留,兩者無法同時達成")
+        for e in sorted(g.clear_elements):
+            if m[KEEP] & m[e]:
+                out.append(f"有{ELEMENT_NAMES[e]}珠設為保留,無法全消{ELEMENT_NAMES[e]}")
+        if g.enhanced_elements or g.enhanced_five:
+            need = set(g.enhanced_elements) | (set(range(5)) if g.enhanced_five else set())
+            for e in sorted(need):
+                if m[e] & m[ENH] and not m[e] & m[ENH] & ~m[KEEP]:
+                    out.append(f"{ELEMENT_NAMES[e]}強化珠全部設為保留,無法消到")
         if m[ELEC] & m[UNKNOWN]:
             out.append("有電擊珠屬性未知,無法消除")
         for e in range(6):
@@ -295,6 +309,10 @@ class Evaluator:
         for e in sorted(g.forbid_elements):
             n = popcount(by_elem[e])
             check(f"不消{ELEMENT_NAMES[e]}", n == 0, max(0.0, 1 - n / 10))
+        if masks[KEEP]:
+            total = popcount(masks[KEEP])
+            used = popcount(masks[KEEP] & cleared)
+            check(f"保留珠不消({total} 顆)", used == 0, 1 - used / total)
         if masks[ELEC]:
             em = masks[ELEC]
             ok = em & cleared == em

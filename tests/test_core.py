@@ -247,6 +247,36 @@ class Diagonal(unittest.TestCase):
         self.assertAlmostEqual(controller.drag_seconds([0, 7], cfg), 0.263)
 
 
+class Keep(unittest.TestCase):
+    def check_uncleared(self, cells, goals, attr):
+        sol = solver.solve(cells, goals, beam_width=1500, max_steps=40, time_limit=20)
+        self.assertTrue(all(ok for _, ok in sol.status), sol.status)
+        cleared = 0
+        for _, mask in groups(solver.apply_path(cells, sol.path)):
+            cleared |= mask
+        final = solver.apply_path(cells, sol.path)
+        kept = [i for i, c in enumerate(final) if getattr(c, attr)]
+        self.assertTrue(kept)
+        self.assertFalse(any(cleared >> i & 1 for i in kept))
+
+    def test_marked_runes(self):
+        cells = [Cell(**vars(c)) for c in RANDOM]
+        for i in (0, 9, 16, 23):
+            cells[i].keep = True
+        self.check_uncleared(cells, solver.Goals(), "keep")
+
+    def test_kind(self):
+        cells = [Cell(**vars(c)) for c in RANDOM]
+        for i in (2, 11, 27):
+            cells[i].enhanced = True
+        self.check_uncleared(cells, solver.Goals(keep_kinds={"enhanced"}), "enhanced")
+
+    def test_conflict_warning(self):
+        cells = [Cell(**vars(c)) for c in RANDOM]
+        cells[0].keep = cells[0].electric = True
+        self.assertTrue(solver.Evaluator(cells, solver.Goals()).warnings())
+
+
 class Vision(unittest.TestCase):
     def synthetic(self):
         hues = [105, 3, 60, 25, 140, 165]
@@ -280,6 +310,34 @@ class Vision(unittest.TestCase):
             self.assertTrue(cells[0].enhanced)
             self.assertFalse(cells[6].enhanced)
             self.assertFalse(cells[6].needs_fix(0.6))
+
+
+class ImageFile(unittest.TestCase):
+    def test_save_load_crop(self):
+        img, expected = Vision().synthetic()
+        with tempfile.TemporaryDirectory(prefix="中文") as tmp:
+            path = os.path.join(tmp, "盤面.png")
+            vision.save_image(path, img)
+            loaded = vision.read_board_image(path)
+            self.assertEqual(vision.changed_cells(img, loaded, 30), [])
+            # 整張模擬器截圖 → 依校準比例裁切
+            full = np.zeros((1000, 600, 3), np.uint8)
+            full[400:900] = img
+            vision.save_image(path, full)
+            cut = vision.read_board_image(path, [0, 0.4, 1, 0.5])
+            self.assertEqual(cut.shape, img.shape)
+            with self.assertRaises(ValueError):
+                vision.read_board_image(path)
+            with open(path, "w") as f:
+                f.write("x")
+            with self.assertRaises(ValueError):
+                vision.read_board_image(path)
+
+    def test_changed_cells(self):
+        img, _ = Vision().synthetic()
+        other = img.copy()
+        other[100:200, 200:300] = 255
+        self.assertEqual(vision.changed_cells(img, other, 30), [8])
 
 
 class FakeMouse:

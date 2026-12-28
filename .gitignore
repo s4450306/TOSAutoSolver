@@ -17,6 +17,7 @@ config.json
 config.json.bad
 presets.json*
 templates/
+captures/
 *.log
 
 # IDE / 系統
