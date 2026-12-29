@@ -1,7 +1,7 @@
 """首消判定 + Beam Search 路徑搜尋。
 
 盤面以位元遮罩表示:第 r 列第 c 欄對應 bit (r*6+c)。
-只計算「首消」,不模擬天降。
+盾牌只看「首消」。開啟疊珠時另外模擬現有珠子落下,不預測新掉落的珠子。
 """
 import time
 from dataclasses import dataclass, field, replace
@@ -159,6 +159,41 @@ def find_groups(masks):
     return groups
 
 
+def _column_above(i):
+    return sum(1 << j for j in range(i % COLS, i, COLS))
+
+
+ABOVE = [_column_above(i) for i in range(CELLS)]
+
+
+def cascade(masks, groups=None):
+    """模擬消除後現有珠子落下的連鎖(不補新珠)。
+
+    回傳 (總 Combo, 總消除粒數, 落珠階段被消掉的保留珠數)。
+    """
+    colors = [*masks[:6], masks[KEEP]]
+    if groups is None:
+        groups = find_groups(colors)
+    combos = cleared = kept = wave = 0
+    while groups:
+        combos += len(groups)
+        gone = 0
+        for _, mask in groups:
+            gone |= mask
+        cleared += popcount(gone)
+        if wave:
+            kept += popcount(gone & colors[6])
+        wave += 1
+        while gone:  # 由上往下逐格移除,上方珠子下移一列
+            low = gone & -gone
+            gone ^= low
+            above = ABOVE[low.bit_length() - 1]
+            keep_bits = ~(above | low)
+            colors = [(m & keep_bits) | ((m & above) << COLS) for m in colors]
+        groups = find_groups(colors)
+    return combos, cleared, kept
+
+
 @dataclass
 class Goals:
     """盾牌條件。"""
@@ -183,6 +218,7 @@ class Goals:
     role_element: int = 0
     role_clear: bool = True     # 角色珠必須首消
     keep_kinds: set = field(default_factory=set)   # 整類保留不消(KIND_NAMES 的鍵)
+    stack: bool = False         # 疊珠:把落珠後的連鎖納入評分
     diagonal: bool = False      # 允許斜轉
     diag_cost: float = 1.0      # 一個斜步耗時相當於幾個直步
 
@@ -382,6 +418,9 @@ class Evaluator:
         else:
             score += combos * 1000
         score += popcount(cleared) * 10
+        if g.stack and groups:  # 權重遠小於盾牌,不會犧牲首消條件
+            total_combos, total_cleared, kept_lost = cascade(masks, groups)
+            score += (total_combos - combos) * 900 + total_cleared * 40 - kept_lost * 2000
         return score, combos, status
 
 
@@ -391,6 +430,9 @@ class Solution:
     combos: int
     status: list        # [(盾牌名稱, 是否達成)]
     elapsed: float
+    total_combos: int = 0   # 以下三項含落珠連鎖(僅疊珠時計算)
+    total_cleared: int = 0
+    kept_lost: int = 0
 
     @property
     def steps(self):
@@ -669,4 +711,7 @@ def _search(cells, goals, beam_width, max_steps, time_limit, stop_event):
         status.append((f"起點 {cell_name(goals.start_cell)}", path[0] == goals.start_cell))
     if goals.end_cell >= 0:
         status.append((f"終點 {cell_name(goals.end_cell)}", path[-1] == goals.end_cell))
-    return Solution(path, combos, status, time.perf_counter() - t0)
+    solution = Solution(path, combos, status, time.perf_counter() - t0)
+    if goals.stack:
+        solution.total_combos, solution.total_cleared, solution.kept_lost = cascade(best[2])
+    return solution

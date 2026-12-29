@@ -247,6 +247,31 @@ class Diagonal(unittest.TestCase):
         self.assertAlmostEqual(controller.drag_seconds([0, 7], cfg), 0.263)
 
 
+class Stacking(unittest.TestCase):
+    def test_cascade_gravity(self):
+        # 底列水消除後,上面的火往下掉排成 3 連
+        cells = board("GLDHGL", "LDHGLD", "FFGLDH", "DHFLGD", "WWWGHL")
+        masks = solver.Evaluator(cells, solver.Goals()).start_masks
+        self.assertEqual(len(solver.find_groups(masks)), 1)
+        self.assertEqual(solver.cascade(masks)[:2], (1, 3))
+
+    def test_two_waves(self):
+        # 中間的水消掉後,上方的火落到下方與另一顆火相連
+        cells = board("LDHGLD", "FLDHGL", "FHLDHG", "WWWGDH", "FDGLHD")
+        masks = solver.Evaluator(cells, solver.Goals()).start_masks
+        first = solver.find_groups(masks)
+        self.assertEqual(len(first), 1)
+        self.assertEqual(solver.cascade(masks)[:2], (2, 6))
+
+    def test_stack_search_gains_and_keeps_shields(self):
+        plain = solver.solve(RANDOM, solver.Goals(), beam_width=600, max_steps=40, time_limit=20)
+        goals = solver.Goals(stack=True, forbid_elements={0})
+        sol = solver.solve(RANDOM, goals, beam_width=600, max_steps=40, time_limit=30)
+        self.assertEqual(plain.total_combos, 0)
+        self.assertTrue(all(ok for _, ok in sol.status), sol.status)
+        self.assertGreaterEqual(sol.total_combos, sol.combos)
+
+
 class Keep(unittest.TestCase):
     def check_uncleared(self, cells, goals, attr):
         sol = solver.solve(cells, goals, beam_width=1500, max_steps=40, time_limit=20)
@@ -310,6 +335,42 @@ class Vision(unittest.TestCase):
             self.assertTrue(cells[0].enhanced)
             self.assertFalse(cells[6].enhanced)
             self.assertFalse(cells[6].needs_fix(0.6))
+
+
+class ShapeRecognition(unittest.TestCase):
+    def rune(self, hue, symbol, sat=220):
+        img = np.full((64, 64, 3), 30, np.uint8)
+        color = cv2.cvtColor(np.uint8([[[hue, sat, 220]]]), cv2.COLOR_HSV2BGR)[0, 0]
+        cv2.circle(img, (32, 32), 29, [int(x) for x in color], -1)
+        white = (255, 255, 255)
+        if symbol == "cross":
+            cv2.line(img, (31, 20), (31, 46), white, 4)
+            cv2.line(img, (18, 33), (44, 33), white, 4)
+        else:
+            cv2.circle(img, (31, 33), 11, white, 4)
+        return img
+
+    def test_shape_rules(self):
+        cfg = config.DEFAULTS
+        with tempfile.TemporaryDirectory(prefix="中文") as tmp:
+            shapes = vision.ShapeStore(tmp)
+            shapes.add(self.rune(25, "cross"), 3)
+            shapes.add(self.rune(140, "ring"), 4)
+            shapes = vision.ShapeStore(tmp)  # 重新讀檔
+            found = shapes.match(self.rune(100, "cross"))  # 顏色不同,圖案相同
+            self.assertEqual(found[0], 3)
+            unsure = Cell(element=0, confidence=0.2)
+            vision.apply_shape(unsure, found, cfg)
+            self.assertEqual(unsure.element, 3)
+            self.assertFalse(unsure.needs_fix(0.6))
+            conflict = Cell(element=4, confidence=0.9)
+            vision.apply_shape(conflict, found, cfg)
+            self.assertTrue(conflict.needs_fix(0.6))
+            # 使用者修正會移除矛盾樣本
+            shapes.add(self.rune(25, "cross"), 2, confirmed=True)
+            self.assertEqual(shapes.match(self.rune(25, "cross"))[0], 2)
+            shapes.clear()
+            self.assertIsNone(shapes.match(self.rune(25, "cross")))
 
 
 class ImageFile(unittest.TestCase):

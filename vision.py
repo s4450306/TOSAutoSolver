@@ -1,4 +1,5 @@
-"""珠子辨識:使用者學習樣本優先,否則用 HSV 色相規則。"""
+"""珠子辨識:使用者學習樣本優先,否則用 HSV 色相 + 中央圖案形狀。"""
+import logging
 import os
 import time
 
@@ -100,6 +101,119 @@ def changed_cells(a, b, threshold):
             if float(np.mean(cv2.absdiff(x, y)[12:-12, 12:-12])) > threshold]
 
 
+# 中央圖案在 64x64 格內的範圍(避開右上角的附加圖示);比對時容許 ±4 像素位移
+_PY, _PX, _SHIFT = (16, 50), (15, 47), 4
+
+
+def _symbol(img):
+    """取三色最小值:白色/淺色圖案會變亮,底色不論哪一色都偏暗。"""
+    return img.min(axis=2)
+
+
+def _patch(img):
+    return _symbol(img)[_PY[0]:_PY[1], _PX[0]:_PX[1]]
+
+
+def _window(img):
+    return _symbol(img)[_PY[0] - _SHIFT:_PY[1] + _SHIFT, _PX[0] - _SHIFT:_PX[1] + _SHIFT]
+
+
+def _ncc(window, patch):
+    score = cv2.matchTemplate(window, patch, cv2.TM_CCOEFF_NORMED)
+    return float(np.nan_to_num(score, posinf=0.0, neginf=0.0).max())
+
+
+class ShapeStore:
+    """每個屬性最多保存幾張「中央圖案」樣本,由辨識結果自動累積。"""
+
+    PER_ELEMENT = 3
+    MIN_CONTRAST = 8.0  # 中央一片單色代表沒有圖案可比
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.items = []  # (路徑, 圖案, 屬性)
+        if not os.path.isdir(folder):
+            return
+        for fn in sorted(os.listdir(folder)):
+            name = fn.split("_")[0]
+            if name not in ELEMENTS or not fn.endswith(".png"):
+                continue
+            path = os.path.join(folder, fn)
+            try:
+                img = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_GRAYSCALE)
+            except OSError:
+                continue
+            if img is not None and img.shape == (_PY[1] - _PY[0], _PX[1] - _PX[0]):
+                self.items.append((path, img, ELEMENTS.index(name)))
+
+    def match(self, img):
+        """回傳 (屬性, 相似度, 與第二名屬性的差距) 或 None。"""
+        window = _window(img)
+        if not self.items or window.std() < self.MIN_CONTRAST:
+            return None
+        best = {}
+        for _, patch, elem in self.items:
+            best[elem] = max(best.get(elem, 0.0), _ncc(window, patch))
+        ranked = sorted(((s, e) for e, s in best.items()), reverse=True)
+        second = ranked[1][0] if len(ranked) > 1 else 0.0
+        return ranked[0][1], ranked[0][0], ranked[0][0] - second
+
+    def add(self, img, element, confirmed=False):
+        """加入樣本。confirmed 表示使用者確認過,會移除與之矛盾的舊樣本。"""
+        patch = _patch(img)
+        if element >= len(ELEMENTS) or patch.std() < self.MIN_CONTRAST:
+            return
+        window = _window(img)
+        similar = [(item, _ncc(window, item[1])) for item in self.items]
+        if confirmed:
+            for item, score in similar:
+                if item[2] != element and score > 0.85:
+                    self._remove(item)
+        elif any(item[2] != element and score > 0.85 for item, score in similar):
+            return
+        if any(item[2] == element and score > 0.97 for item, score in similar):
+            return
+        same = [i for i in self.items if i[2] == element]
+        if len(same) >= self.PER_ELEMENT:
+            if not confirmed:
+                return
+            self._remove(same[0])
+        try:
+            os.makedirs(self.folder, exist_ok=True)
+            path = os.path.join(self.folder, f"{ELEMENTS[element]}_{time.time_ns()}.png")
+            save_image(path, patch)
+        except OSError:
+            logging.exception("圖案樣本寫入失敗")
+            return
+        self.items.append((path, patch.copy(), element))
+
+    def _remove(self, item):
+        try:
+            os.remove(item[0])
+        except OSError:
+            pass
+        self.items = [i for i in self.items if i[0] != item[0]]
+
+    def clear(self):
+        for item in list(self.items):
+            self._remove(item)
+
+
+def apply_shape(cell, found, cfg):
+    """用圖案比對結果修正顏色判斷。"""
+    if not found:
+        return
+    elem, score, margin = found
+    if score < cfg["shape_accept"] or margin < cfg["shape_margin"]:
+        return
+    threshold = cfg["confidence_threshold"]
+    if cell.confidence >= threshold:
+        if elem != cell.element and score >= cfg["shape_override"]:
+            cell.confidence = 0.3   # 顏色和圖案明顯矛盾 → 請使用者確認
+    elif elem == cell.element or score >= cfg["shape_override"]:
+        cell.element, cell.confidence = elem, max(score, threshold)
+
+
 class TemplateStore:
     """學習樣本。檔名格式:屬性_旗標_時間.png(旗標 e/q/f/w/z,n 表示無)。"""
 
@@ -107,6 +221,7 @@ class TemplateStore:
         self.folder = folder
         self.items = []  # (路徑, 影像, 屬性, 旗標字串)
         self.load()
+        self.shapes = ShapeStore(os.path.join(folder, "shapes"))
 
     def load(self):
         self.items = []
@@ -147,6 +262,7 @@ class TemplateStore:
             if not cell.edited or cell.needs_fix(threshold):
                 continue
             self.add(img, cell)
+            self.shapes.add(img, cell.element, confirmed=True)
             cell.edited = False
             if not (cell.enhanced or cell.question or cell.frozen or cell.weathered
                     or cell.electric):
@@ -168,6 +284,7 @@ class TemplateStore:
     def clear(self):
         for item in list(self.items):
             self._remove(item)
+        self.shapes.clear()
 
     def match(self, img):
         """回傳 (分數, 屬性, 旗標, 與次佳不同標籤的差距) 或 None。"""
@@ -182,7 +299,7 @@ class TemplateStore:
 def recognize(board_img, cfg, store: TemplateStore):
     """辨識整個盤面,回傳 (cells, 30 格影像)。"""
     images = split_cells(board_img)
-    cells = []
+    cells, by_color = [], []
     for img in images:
         found = store.match(img)
         if found and found[0] >= cfg["template_accept"]:
@@ -197,4 +314,11 @@ def recognize(board_img, cfg, store: TemplateStore):
         else:
             elem, conf = classify_by_hue(img, cfg["hue_ranges"])
             cells.append(Cell(element=elem, confidence=conf))
+            by_color.append((img, cells[-1]))
+    # 先用顏色很確定的格子累積圖案樣本,再回頭檢查每一格
+    for img, cell in by_color:
+        if cell.confidence >= 0.8:
+            store.shapes.add(img, cell.element)
+    for img, cell in by_color:
+        apply_shape(cell, store.shapes.match(img), cfg)
     return cells, images

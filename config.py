@@ -28,6 +28,9 @@ DEFAULTS = {
     # --- 辨識 ---
     "confidence_threshold": 0.60,
     "template_accept": 0.82,
+    "shape_accept": 0.55,      # 中央圖案比對:最低相似度
+    "shape_margin": 0.15,      # 與第二名屬性的最小差距
+    "shape_override": 0.80,    # 顏色不確定時,圖案需多像才能推翻顏色
     "flag_accept": 0.93,       # 套用強化/冰凍等狀態所需的相似度
     # OpenCV 色相範圍 (0-179),可依實機畫面微調
     "hue_ranges": {

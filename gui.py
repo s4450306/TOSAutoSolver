@@ -122,6 +122,8 @@ class App:
         self.diag_ms_box = ttk.Spinbox(row, from_=40, to=200, increment=5, width=4)
         self.diag_ms_box.pack(side="left", padx=2)
         ttk.Label(row, text="毫秒").pack(side="left")
+        self.stack_box = ttk.Checkbutton(row, text="疊珠")
+        self.stack_box.pack(side="left", padx=(6, 0))
         row = ttk.Frame(btns)
         row.pack(fill="x", pady=2)
         self.slot_box = ttk.Combobox(row, state="readonly", width=14)
@@ -155,6 +157,7 @@ class App:
         self.seconds_box.config(textvariable=self.vars["seconds"])
         self.strict_box.config(variable=self.vars["strict"])
         self.diag_box.config(variable=self.vars["diagonal"])
+        self.stack_box.config(variable=self.vars["stack"])
         self.diag_ms_box.config(textvariable=self.vars["diag_ms"])
         self.refresh_slots(0)
 
@@ -175,6 +178,7 @@ class App:
             "role_clear": tk.BooleanVar(value=True), "avoid": tk.BooleanVar(value=True),
             "strict": tk.BooleanVar(),
             "diagonal": tk.BooleanVar(), "diag_ms": tk.StringVar(value="75"),
+            "stack": tk.BooleanVar(),
             **{f"keep_{kind}": tk.BooleanVar() for kind in solver.KIND_NAMES},
             "seconds": tk.StringVar(value="4.5"),
         }
@@ -314,7 +318,7 @@ class App:
             puzzle=v["puzzle"].get(), puzzle_same_element=v["puzzle_same"].get(),
             puzzle_single_group=v["puzzle_group"].get(), avoid_interference=v["avoid"].get(),
             keep_kinds={kind for kind in solver.KIND_NAMES if v[f"keep_{kind}"].get()},
-            diagonal=diagonal, diag_cost=cost)
+            diagonal=diagonal, diag_cost=cost, stack=v["stack"].get())
 
     def read_diag_ms(self):
         try:
@@ -340,6 +344,8 @@ class App:
         on = ["必達"] if v["strict"].get() else []
         if v["diagonal"].get():
             on.append("斜轉")
+        if v["stack"].get():
+            on.append("疊珠")
         if v["combo_mode"].get() == "exact":
             on.append("剛好C")
         if v["count_op"].get() != "不限":
@@ -811,7 +817,7 @@ class App:
         steps = controller.max_steps_within_time(cfg, goals.role_col >= 0)
         # 路徑越長,給搜尋越多時間
         budget = max(cfg["search_time_limit"],
-                     min(45.0, steps * (0.3 if goals.diagonal else 0.2)))
+                     min(45.0, steps * (0.3 if goals.diagonal or goals.stack else 0.2)))
         self.stop_event.clear()
         self.solution = None
         self.redraw()
@@ -838,6 +844,17 @@ class App:
         slants = sum(solver.is_diagonal(a, b) for a, b in zip(sol.path, sol.path[1:]))
         drag = controller.drag_seconds(sol.path, self.cfg, goals.role_col >= 0)
         lines[0] += f"    預估拖曳:{drag:.1f} 秒" + (f"    斜步:{slants}" if slants else "")
+        if goals.stack:
+            cleared = 0
+            board = solver.apply_path(self.cells, sol.path, goals)
+            masks = solver.Evaluator(board, solver.Goals()).start_masks
+            for _, mask in solver.find_groups(masks):
+                cleared |= mask
+            line = (f"首消 {sol.combos} C / {solver.popcount(cleared)} 粒 → 含落珠 "
+                    f"{sol.total_combos} C / {sol.total_cleared} 粒(不含新掉落的珠子)")
+            if sol.kept_lost:
+                line += f";注意:落珠時會消掉 {sol.kept_lost} 顆保留珠"
+            lines.append(line)
         if goals.role_col >= 0:
             lines.append(f"起手:把第 {goals.role_col + 1} 位角色往下拉進盤面(S 點)")
         self.result_label.config(text="\n".join(lines))
